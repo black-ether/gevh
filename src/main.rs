@@ -24,6 +24,7 @@ struct Options {
     source: Option<(String, std::path::PathBuf)>,
     watch_codex: bool,
     export_transcript: bool,
+    bundle: bool,
     output: Option<std::path::PathBuf>,
     headless: bool,
 }
@@ -38,6 +39,7 @@ impl Options {
                 Some("--no-osc8") => options.no_osc8 = true,
                 Some("--watch-codex") => options.watch_codex = true,
                 Some("--export-transcript") => options.export_transcript = true,
+                Some("--bundle") => options.bundle = true,
                 Some("--output" | "-o") if options.output.is_none() => {
                     options.output = Some(args.next().ok_or("expected --output FILE")?.into())
                 }
@@ -91,6 +93,13 @@ impl Options {
         }
         if options.output.is_some() && !options.export_transcript {
             return Err("--output requires --export-transcript");
+        }
+        if options.bundle
+            && (!options.export_transcript
+                || !matches!(&options.source, Some((adapter, _)) if adapter == "gev")
+                || options.output.is_none())
+        {
+            return Err("--bundle requires --session gev FILE --export-transcript --output DIR");
         }
         Ok(options)
     }
@@ -154,6 +163,10 @@ fn session_arguments_and_sources() {
         "--session gev file --stress",
         "--session gev a --session gev b",
         "--export-transcript",
+        "--bundle",
+        "--session gev file --export-transcript --bundle",
+        "--session codex file --export-transcript --bundle --output directory",
+        "--session gev file --bundle --output directory",
         "--session codex tests/fixtures/codex.jsonl --output out.md",
         "--session codex tests/fixtures/codex.jsonl --export-transcript --output",
     ] {
@@ -163,6 +176,11 @@ fn session_arguments_and_sources() {
         parse("--session codex tests/fixtures/codex.jsonl --export-transcript --output out.md")
             .unwrap()
             .export_transcript
+    );
+    assert!(
+        parse("--session gev file --export-transcript --bundle --output directory")
+            .unwrap()
+            .bundle
     );
     for invalid in [
         "--session gev tests/fixtures",
@@ -225,6 +243,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              gevh attach <selector> [--instance <prefix>]\n  \
                                   attach fullscreen (Ctrl+] to detach)\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
+             gevh --session gev <events.jsonl> --export-transcript --bundle --output <dir>\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
@@ -247,6 +266,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "expected a local session file",
             )
             .into());
+        }
+        if let (true, Some(destination)) = (options.bundle, &options.output) {
+            let recording = std::path::absolute(path)?;
+            let session = gevh::session::import(adapter, &recording)?;
+            let saved =
+                gevh::session::bundle::render(&session, &recording).write_new(destination)?;
+            println!("wrote {}", saved.display());
+            return Ok(());
         }
         let session = gevh::session::import(adapter, path)?;
         let destination = match &options.output {

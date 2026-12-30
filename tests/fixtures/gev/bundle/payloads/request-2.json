@@ -1,0 +1,1 @@
+{"messages":[{"role":"system","content":"Use the recorded tools."},{"role":"user","content":"Inspect the fixture.\n\nKeep the output verbatim."},{"role":"assistant","content":"recorded previous context"}],"tools":[{"type":"function","function":{"name":"shell","description":"Run a fixture command."}}],"model":"fixture-model"}

@@ -1,0 +1,354 @@
+use super::super::semantic::{Command, Content};
+use super::{
+    gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export, Observation,
+    Session, SourceIds, COMMAND_CHARS, RESULT_CHARS, RESULT_LINES,
+};
+use crate::session::ExecutionResource;
+use serde::Serialize;
+use serde_json::Value;
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
+
+#[derive(Serialize)]
+pub(super) struct CallIndex {
+    address: String,
+    round: Option<String>,
+    tool_call_id: Option<String>,
+    source_ids: SourceIds,
+    call_path: Option<String>,
+    result_path: Option<String>,
+    call_inline: bool,
+    result_inline: bool,
+    exit_code: Option<i64>,
+    duration_ms: Option<u64>,
+}
+
+pub(super) enum CallEvidence<'a> {
+    Execution(ExecutionResource<'a>),
+    Anonymous {
+        event: &'a Observation,
+        call: &'a Value,
+    },
+}
+
+impl Export {
+    pub(super) fn tools(
+        &mut self,
+        body: &mut String,
+        session: &Session,
+        recording: &Path,
+        round: Option<&str>,
+        calls: Vec<CallEvidence<'_>>,
+    ) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut summary = Vec::new();
+        let mut links = Vec::new();
+        let mut inline_results = Vec::new();
+        for (index, evidence) in calls.into_iter().enumerate() {
+            let number = index + 1;
+            let address = format!("{}-call{number}", round.unwrap_or("unassociated"));
+            let (execution, call, label, records) = match evidence {
+                CallEvidence::Execution(execution) => (
+                    Some(execution),
+                    call_text(execution),
+                    execution
+                        .invocation()
+                        .and_then(|call| call["name"].as_str())
+                        .unwrap_or("Tool"),
+                    execution.records(),
+                ),
+                CallEvidence::Anonymous { event, call } => (
+                    None,
+                    recorded_call_text(call),
+                    call["name"].as_str().unwrap_or("Tool"),
+                    std::slice::from_ref(event),
+                ),
+            };
+            let commands: Vec<_> = execution
+                .into_iter()
+                .flat_map(|execution| execution.commands())
+                .collect();
+            let end = commands
+                .iter()
+                .flat_map(|command| command.records())
+                .filter(|record| record.event == "execution_end")
+                .last();
+            let exit_code = end.and_then(|record| record.native.get("exit_code")?.as_i64());
+            let duration_ms = end.and_then(|record| record.duration_ms).or_else(|| {
+                execution?
+                    .records()
+                    .iter()
+                    .rev()
+                    .find_map(|record| record.duration_ms)
+            });
+            let call_inline = index == 0 && call.as_deref().is_some_and(command_fits);
+            let call_path = match call {
+                Some(call) if call_inline => {
+                    summary.push(inline_code(&call));
+                    None
+                }
+                Some(call) => {
+                    if index == 0 {
+                        summary.push(inline_code(&command_preview(&call)));
+                    }
+                    let path = format!("tools/{address}-call.txt");
+                    links.push(link(&path));
+                    self.spill(
+                        path.clone(),
+                        "call",
+                        call.into_bytes(),
+                        exit_code,
+                        duration_ms,
+                    );
+                    Some(path)
+                }
+                None => {
+                    if index == 0 {
+                        summary.push(label.to_owned());
+                    }
+                    None
+                }
+            };
+            let exit = exit_code.map_or_else(|| "?".into(), |code| code.to_string());
+            let duration = duration_ms.map_or_else(|| "?".into(), |ms| seconds(ms.into()));
+            summary.push(format!("call{number} exit {exit} / {duration}"));
+
+            let artifact = end.and_then(|record| record.native.get("artifact"));
+            let result = artifact
+                .and_then(|artifact| artifact_bytes(recording, artifact))
+                .or_else(|| {
+                    let row = session.raw_record_value(end?.line)?;
+                    row["observation"]
+                        .as_str()
+                        .map(|text| text.as_bytes().to_vec())
+                })
+                .or_else(|| {
+                    execution?
+                        .result()
+                        .map(|value| value_text(value).into_owned().into_bytes())
+                });
+            let mut result_inline = false;
+            let result_path = result.and_then(|bytes| {
+                if let Some(text) = inline_result(&bytes) {
+                    inline_results.push((format!("{address}-result"), text.to_owned()));
+                    result_inline = true;
+                    return None;
+                }
+                let path = format!("tools/{address}-result.txt");
+                links.push(link(&path));
+                self.spill(path.clone(), "result", bytes, exit_code, duration_ms);
+                Some(path)
+            });
+            let source_ids = source_ids(
+                session,
+                records
+                    .iter()
+                    .chain(commands.iter().flat_map(|command| command.records())),
+            );
+            self.calls.push(CallIndex {
+                address,
+                round: round.map(str::to_owned),
+                tool_call_id: execution.and_then(|execution| execution.call_id()),
+                source_ids,
+                call_path,
+                result_path,
+                call_inline,
+                result_inline,
+                exit_code,
+                duration_ms,
+            });
+        }
+        write!(body, "**Tools:** {}", summary.join(" · ")).unwrap();
+        if !links.is_empty() {
+            write!(body, "\\\n{}", links.join(" · ")).unwrap();
+        }
+        body.push_str("\n\n");
+        for (address, result) in inline_results {
+            writeln!(body, "{address}\n").unwrap();
+            write_fenced(body, &result, "text");
+        }
+    }
+}
+
+fn value_text(value: &Value) -> Cow<'_, str> {
+    value
+        .as_str()
+        .map_or_else(|| Cow::Owned(value.to_string()), Cow::Borrowed)
+}
+
+fn recorded_call_text(call: &Value) -> Option<String> {
+    let arguments = call.get("arguments").filter(|value| !value.is_null())?;
+    let decoded = arguments
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let fields = decoded.as_ref().unwrap_or(arguments);
+    let value = fields
+        .get("command")
+        .or_else(|| fields.get("cmd"))
+        .unwrap_or(arguments);
+    Some(value_text(value).into_owned())
+}
+
+pub(super) fn round_calls<'a>(
+    session: &'a Session,
+    end: Option<&'a Observation>,
+    response: Option<&'a Value>,
+    executions: Vec<ExecutionResource<'a>>,
+) -> Vec<CallEvidence<'a>> {
+    let Some((end, row)) = end.and_then(|end| Some((end, session.raw_record_value(end.line)?)))
+    else {
+        return executions
+            .into_iter()
+            .map(CallEvidence::Execution)
+            .collect();
+    };
+    let calls = gev::response_calls(row, response.unwrap_or(&Value::Null));
+    let provider_id = |call: &Value| {
+        call["provider_call_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    };
+    let count = calls.iter().filter(|call| !provider_id(call)).count();
+    if count < 2 {
+        return executions
+            .into_iter()
+            .map(CallEvidence::Execution)
+            .collect();
+    }
+
+    // The shared projection groups ID-less declarations from one response on
+    // its event line. Keep every declaration for the bundle using that event's
+    // ordered call list. Only the last declaration owns the projected details.
+    let mut projected: Vec<_> = executions.into_iter().map(Some).collect();
+    let mut evidence = Vec::new();
+    let last_anonymous = calls.iter().rposition(|call| !provider_id(call));
+    for (index, call) in calls.iter().enumerate() {
+        let id = call["provider_call_id"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+        if id.is_none() && Some(index) != last_anonymous {
+            evidence.push(CallEvidence::Anonymous { event: end, call });
+            continue;
+        }
+        if let Some(execution) = projected
+            .iter_mut()
+            .find(|entry| {
+                entry.is_some_and(|execution| {
+                    execution.call_id().as_deref() == id
+                        && execution
+                            .records()
+                            .iter()
+                            .any(|record| record.line == end.line)
+                })
+            })
+            .and_then(Option::take)
+        {
+            evidence.push(CallEvidence::Execution(execution));
+        }
+    }
+    evidence.extend(projected.into_iter().flatten().map(CallEvidence::Execution));
+    evidence
+}
+
+pub(super) fn retrieval_query(execution: ExecutionResource<'_>) -> Option<&str> {
+    execution
+        .records()
+        .iter()
+        .find_map(|record| record.native.get("need")?["raw"].as_str())
+}
+
+fn call_text(execution: ExecutionResource<'_>) -> Option<String> {
+    if let Content::Tool(tool) = execution.content() {
+        if let Some(call) = tool.calls.first() {
+            match call.command() {
+                Some(Command::Line(text)) => return Some(text.to_owned()),
+                Some(Command::Argv(args)) => {
+                    return Some(serde_json::to_string(&args).expect("JSON command"))
+                }
+                None => {}
+            }
+        }
+        if let Some(value) = execution.arguments() {
+            return Some(value_text(value).into_owned());
+        }
+    }
+    if let Some(command) = execution.commands().find_map(|command| {
+        let Content::Shell(shell) = command.content() else {
+            return None;
+        };
+        shell
+            .script
+            .map(str::to_owned)
+            .or_else(|| match shell.command? {
+                Command::Line(text) => Some(text.to_owned()),
+                Command::Argv(args) => Some(serde_json::to_string(&args).expect("JSON command")),
+            })
+    }) {
+        return Some(command);
+    }
+    retrieval_query(execution).map(str::to_owned)
+}
+
+fn command_fits(text: &str) -> bool {
+    !text.is_empty() && !text.contains(['\r', '\n', '\0']) && text.chars().count() <= COMMAND_CHARS
+}
+
+fn inline_result(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    (line_count(bytes) <= RESULT_LINES
+        && text.chars().count() <= RESULT_CHARS
+        && !text.contains('\0'))
+    .then_some(text)
+}
+
+fn command_preview(text: &str) -> String {
+    let chars: Vec<_> = text
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let edge = (chars.len().saturating_sub(1).min(COMMAND_CHARS - 1)) / 2;
+    let start: String = chars[..edge].iter().collect();
+    let end: String = chars[chars.len() - edge..].iter().collect();
+    format!("{start}…{end}")
+}
+
+fn artifact_bytes(recording: &Path, artifact: &Value) -> Option<Vec<u8>> {
+    let path = artifact["path"].as_str()?;
+    let filename = path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|name| !matches!(*name, "" | "." | ".."))?;
+    let parent = recording.parent()?;
+    let local_root = parent.canonicalize().ok()?.join("artifacts");
+    let local = local_root
+        .join(filename)
+        .canonicalize()
+        .ok()
+        .filter(|local| local.parent() == Some(local_root.as_path()));
+    let read = |path: &Path| path.is_file().then(|| fs::read(path).ok()).flatten();
+    local.as_deref().and_then(read).or_else(|| {
+        let path = Path::new(path);
+        if path.is_absolute() {
+            read(path)
+        } else {
+            read(&parent.join(path))
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_limits_count_characters_and_lines_independently() {
+        assert!(inline_result("é".repeat(600).as_bytes()).is_some());
+        assert!(inline_result("é".repeat(601).as_bytes()).is_none());
+        assert!(inline_result(b"1\r\n2\r\n3\r\n").is_some());
+        assert!(inline_result(b"1\r2\r3\r4\r").is_none());
+    }
+}

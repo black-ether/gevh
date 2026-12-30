@@ -1,4 +1,5 @@
 mod access;
+pub mod bundle;
 mod codex;
 #[cfg(test)]
 mod codex_tests;

@@ -1,1 +1,2 @@
 tests/fixtures/gev/*/payloads/* -text
+tests/fixtures/gev/*/artifacts/* -text
