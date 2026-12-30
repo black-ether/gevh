@@ -5,6 +5,7 @@ mod codex;
 mod codex_tests;
 #[cfg(test)]
 mod content_tests;
+pub mod discovery;
 pub(crate) mod document;
 pub(crate) mod flow;
 pub(crate) mod gev;

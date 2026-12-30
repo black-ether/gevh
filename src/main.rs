@@ -4,6 +4,7 @@
 //! Run: `cargo run --release` from the crate directory.
 
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind};
@@ -11,6 +12,7 @@ use crossterm::execute;
 use ratatui::Terminal;
 
 use gevh::ipc::AppIpc;
+use gevh::session::discovery;
 use gevh::{
     application_data_paths, draw, preference_candidates, save_preferences, seed_workspace_guarded,
     start_metrics, App, Mode, PreferenceKind, SettingsPage,
@@ -19,19 +21,24 @@ use gevh::{
 #[derive(Default)]
 struct Options {
     stress: bool,
-    gev: Option<std::path::PathBuf>,
+    gev: Option<PathBuf>,
     no_osc8: bool,
-    source: Option<(String, std::path::PathBuf)>,
+    source: Option<(String, PathBuf)>,
+    list_sessions: bool,
+    sessions_root: Option<PathBuf>,
+    limit: Option<usize>,
     watch_codex: bool,
     export_transcript: bool,
     bundle: bool,
-    output: Option<std::path::PathBuf>,
+    output: Option<PathBuf>,
     headless: bool,
 }
 
 impl Options {
-    fn parse(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, &'static str> {
+    fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Self, &'static str> {
         let mut options = Self::default();
+        let mut args = args.peekable();
+        let mut gev_without_source = false;
         while let Some(arg) = args.next() {
             match arg.to_str() {
                 Some("--headless") => options.headless = true,
@@ -40,22 +47,74 @@ impl Options {
                 Some("--watch-codex") => options.watch_codex = true,
                 Some("--export-transcript") => options.export_transcript = true,
                 Some("--bundle") => options.bundle = true,
+                Some("--list") => options.list_sessions = true,
+                Some("--sessions-root") if options.sessions_root.is_none() => {
+                    options.sessions_root =
+                        Some(args.next().ok_or("expected --sessions-root DIR")?.into());
+                }
+                Some("--limit") if options.limit.is_none() => {
+                    options.limit = Some(
+                        args.next()
+                            .and_then(|value| value.to_str()?.parse().ok())
+                            .ok_or("expected --limit followed by a nonnegative integer")?,
+                    );
+                }
                 Some("--output" | "-o") if options.output.is_none() => {
                     options.output = Some(args.next().ok_or("expected --output FILE")?.into())
                 }
                 Some("--gev") if options.gev.is_none() => {
                     options.gev = Some(args.next().ok_or("expected --gev FILE")?.into())
                 }
-                Some("--session") if options.source.is_none() => {
+                Some("--session") if options.source.is_none() && !gev_without_source => {
                     let adapter = args.next().ok_or("expected --session codex|gev FILE")?;
                     if adapter != "codex" && adapter != "gev" {
                         return Err("unsupported adapter, expected codex or gev");
                     }
-                    let path = args.next().ok_or("missing session file")?;
-                    options.source = Some((adapter.to_string_lossy().into_owned(), path.into()));
+                    if adapter == "gev"
+                        && args.peek().is_none_or(|next| {
+                            matches!(
+                                next.to_str(),
+                                Some("--list" | "--sessions-root" | "--limit")
+                            )
+                        })
+                    {
+                        gev_without_source = true;
+                    } else {
+                        let path = args.next().ok_or("missing session file")?;
+                        options.source =
+                            Some((adapter.to_string_lossy().into_owned(), path.into()));
+                    }
                 }
                 _ => return Err("unexpected argument, see gevh --help"),
             }
+        }
+        if options.list_sessions {
+            if !gev_without_source {
+                return Err("--list requires --session gev without a file, directory, or prefix");
+            }
+            if options.headless
+                || options.gev.is_some()
+                || options.stress
+                || options.watch_codex
+                || options.no_osc8
+                || options.export_transcript
+                || options.bundle
+                || options.output.is_some()
+            {
+                return Err("unexpected option for --session gev --list");
+            }
+            return Ok(options);
+        }
+        if gev_without_source {
+            return Err("missing Gev session file, directory, or prefix");
+        }
+        if options.limit.is_some() {
+            return Err("--limit requires --session gev --list");
+        }
+        let gev_export = options.export_transcript
+            && matches!(&options.source, Some((adapter, _)) if adapter == "gev");
+        if options.sessions_root.is_some() && !gev_export {
+            return Err("--sessions-root requires Gev session listing or transcript export");
         }
         if options.headless {
             if options.watch_codex {
@@ -94,11 +153,7 @@ impl Options {
         if options.output.is_some() && !options.export_transcript {
             return Err("--output requires --export-transcript");
         }
-        if options.bundle
-            && (!options.export_transcript
-                || !matches!(&options.source, Some((adapter, _)) if adapter == "gev")
-                || options.output.is_none())
-        {
+        if options.bundle && (!gev_export || options.output.is_none()) {
             return Err("--bundle requires --session gev FILE --export-transcript --output DIR");
         }
         Ok(options)
@@ -169,6 +224,13 @@ fn session_arguments_and_sources() {
         "--session gev file --bundle --output directory",
         "--session codex tests/fixtures/codex.jsonl --output out.md",
         "--session codex tests/fixtures/codex.jsonl --export-transcript --output",
+        "--list",
+        "--session codex file --list",
+        "--session gev file --list",
+        "--session gev --list --limit -1",
+        "--session gev file --export-transcript --limit 1",
+        "--session codex file --export-transcript --sessions-root directory",
+        "--session gev file --sessions-root directory",
     ] {
         assert!(parse(invalid).is_err());
     }
@@ -181,6 +243,13 @@ fn session_arguments_and_sources() {
         parse("--session gev file --export-transcript --bundle --output directory")
             .unwrap()
             .bundle
+    );
+    let list = parse("--session gev --limit 1 --sessions-root directory --list").unwrap();
+    assert!(list.list_sessions);
+    assert_eq!(list.limit, Some(1));
+    assert_eq!(
+        list.sessions_root.as_deref(),
+        Some(std::path::Path::new("directory"))
     );
     for invalid in [
         "--session gev tests/fixtures",
@@ -243,7 +312,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              gevh attach <selector> [--instance <prefix>]\n  \
                                   attach fullscreen (Ctrl+] to detach)\n\n\
              --export-transcript writes a Markdown transcript without starting the TUI.\n\
-             For gev transcript export, --session gev accepts events.jsonl or its directory.\n\
+             Gev transcript export accepts events.jsonl, its directory, or a unique session ID prefix.\n\
+             gevh --session gev --list [--sessions-root DIR] [--limit N]\n\
+             Listing and prefix lookup use --sessions-root DIR, GEV_AI_LOG_DIR, or ~/.gev/sessions.\n\
              gevh --session gev <events.jsonl> --export-transcript --bundle --output <dir>\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
@@ -253,6 +324,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let options = Options::parse(args.into_iter())?;
+    if options.list_sessions {
+        discovery::write_list(
+            io::stdout().lock(),
+            options.sessions_root.as_deref(),
+            options.limit,
+        )?;
+        return Ok(());
+    }
     if options.headless {
         return run_headless_process();
     }
@@ -262,15 +341,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .ok_or("--export-transcript requires --session codex|gev FILE")?;
         let resolved;
-        let path = if adapter == "gev" && path.metadata()?.is_dir() {
-            resolved = path.join("events.jsonl");
-            if !resolved.is_file() {
-                return Err(format!(
-                    "gev session directory {} has no events.jsonl file",
-                    path.display()
-                )
-                .into());
-            }
+        let path = if adapter == "gev" {
+            resolved = discovery::export_input(path, options.sessions_root.as_deref())?;
             resolved.as_path()
         } else {
             path.as_path()
