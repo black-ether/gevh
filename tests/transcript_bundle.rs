@@ -141,12 +141,12 @@ fn golden_gev_bundle_links_index_and_evidence() {
         )
         .unwrap();
         assert_eq!(
-            fs::read(output.join(format!("tools/{address}-call.txt"))).unwrap(),
+            fs::read(output.join(format!("tools/{address}-call.md"))).unwrap(),
             args["command"].as_str().unwrap().as_bytes()
         );
     }
     assert_eq!(
-        fs::read(output.join("tools/t1-r1-call2-result.txt")).unwrap(),
+        fs::read(output.join("tools/t1-r1-call2-result.md")).unwrap(),
         fs::read(source.join("artifacts/fixture-result.txt")).unwrap()
     );
     let events = fs::read_to_string(recording).unwrap();
@@ -156,7 +156,7 @@ fn golden_gev_bundle_links_index_and_evidence() {
         .find(|row| row["record_seq"] == 15)
         .unwrap();
     assert_eq!(
-        fs::read(output.join("tools/t1-r2-call1-result.txt")).unwrap(),
+        fs::read(output.join("tools/t1-r2-call1-result.md")).unwrap(),
         end["observation"].as_str().unwrap().as_bytes()
     );
     let failed_result = items
@@ -208,7 +208,7 @@ fn bundle_reports_missing_source_ids_cost_and_window() {
     assert_eq!(manifest["calls"][0]["call_inline"], true);
     assert_eq!(manifest["calls"][1]["address"], "t1-r1-call2");
     assert_eq!(
-        fs::read(output.join("tools/t1-r1-call2-call.txt")).unwrap(),
+        fs::read(output.join("tools/t1-r1-call2-call.md")).unwrap(),
         b"echo second"
     );
     let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
@@ -256,7 +256,7 @@ fn bundle_prefers_the_session_artifact_when_both_paths_exist() {
         .write_new(&temp.0.join("bundle"))
         .unwrap();
     assert_eq!(
-        fs::read(output.join("tools/t1-r1-call2-result.txt")).unwrap(),
+        fs::read(output.join("tools/t1-r1-call2-result.md")).unwrap(),
         fs::read(local).unwrap()
     );
 }
@@ -340,7 +340,7 @@ fn bundle_preserves_saved_evidence_and_marks_unavailable_sources() {
         ),
         (
             "artifacts/old-overflow-2.txt",
-            "tools/t1-r1-call1-result.txt",
+            "tools/t1-r1-call1-result.md",
             "result",
         ),
     ] {
@@ -769,7 +769,7 @@ fn default_exports_match_pre_slice_recordings_byte_for_byte() {
     let manifest_bytes = fs::read(bundle.join("manifest.json")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(manifest_bytes)),
-        "85dcde541b371fdf548ae043b070843fbefad921b75bc6f9c3fde7d074c123f1"
+        "8d4b5ed0ea3d9039aa4f3e314097a55cfedd670e2dfa08fca7de321f811a332e"
     );
     for args in [
         ["--format", "ndjson"],
@@ -813,7 +813,17 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
     assert!(transcript.contains("\u{f007} **User:** Inspect the fixture."));
     assert!(transcript.contains("\u{f4be} **Agent:** Checking the fixture."));
     assert!(transcript.contains("## Compaction · window-1 → window-2"));
-    assert!(transcript.contains("Thinking unavailable (encrypted)."));
+    assert_eq!(
+        transcript
+            .matches("Thinking unavailable (encrypted).")
+            .count(),
+        1
+    );
+    assert!(transcript
+        .split("## Turn 1 · Round 1")
+        .next()
+        .unwrap()
+        .contains("Thinking unavailable (encrypted)."));
     let mut link_count = 0;
     for event in Parser::new(&transcript) {
         if let Event::Start(Tag::Link { dest_url, .. }) = event {
@@ -824,7 +834,7 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
             link_count += 1;
         }
     }
-    assert_eq!(link_count, 7);
+    assert_eq!(link_count, 6);
 
     let manifest = json_file(&output.join("manifest.json"));
     assert_eq!(manifest["schema"], "transcript-bundle/0");
@@ -863,11 +873,11 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
         b"Compacted fixture summary."
     );
     assert_eq!(
-        fs::read(output.join("tools/t2-r1-call1-result.txt")).unwrap(),
+        fs::read(output.join("tools/t2-r1-call1-result.md")).unwrap(),
         b"line one\nline two\nline three\nline four\n"
     );
     assert_eq!(
-        fs::read(output.join("tools/t2-r1-call1-call.txt")).unwrap(),
+        fs::read(output.join("tools/t2-r1-call1-call.md")).unwrap(),
         b"printf 'abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789\nend'"
     );
     assert!(fs::read_to_string(output.join("system.md"))
@@ -879,27 +889,24 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
     assert!(!fs::read_to_string(output.join("system.md"))
         .unwrap()
         .contains("Second turn developer note."));
-    assert!(fs::read_to_string(output.join("system-v2.md"))
-        .unwrap()
-        .contains("Second turn developer note."));
-    assert!(!output.join("system-v3.md").exists());
+    assert!(!output.join("system-v2.md").exists());
     assert!(!transcript.contains("opaque-encrypted"));
     assert_eq!(
-        manifest["fidelity_notes"][0],
-        json!({"item":"Unknown record types","reason":"unknown","count":1,"types":{"future_record":1}})
+        manifest["fidelity_notes"],
+        json!([
+            {"item":"Unknown record types","reason":"unknown","count":1,"types":{"future_record":1}},
+            {"item":"Thinking","reason":"encrypted"}
+        ])
     );
 
     let rounds = manifest["rounds"].as_array().unwrap();
     assert_eq!(addresses(&manifest["rounds"]), ["t1-r1", "t1-r2", "t2-r1"]);
     assert_eq!(rounds[0]["source_ids"]["turn_id"], json!(["turn-1"]));
     assert_eq!(rounds[0]["source_ids"]["response_id"], json!(["resp-1"]));
-    assert_eq!(
-        rounds[2]["fidelity_notes"],
-        json!([{"item":"Thinking","reason":"encrypted"}])
-    );
+    assert!(rounds[2].get("fidelity_notes").is_none());
     assert_eq!(rounds[2]["source_ids"]["turn_id"], json!(["turn-2"]));
     assert_eq!(rounds[0]["system"], "system.md");
-    assert_eq!(rounds[2]["system"], "system-v2.md");
+    assert_eq!(rounds[2]["system"], "system.md");
     let calls = manifest["calls"].as_array().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0]["address"], "t1-r1-call1");
@@ -911,8 +918,8 @@ fn golden_codex_bundle_links_index_compaction_and_honesty() {
     assert_eq!(calls[1]["tool_call_id"], "call-long");
     assert_eq!(calls[1]["source_ids"]["call_id"], json!(["call-long"]));
     assert_eq!(calls[1]["source_ids"]["turn_id"], json!(["turn-2"]));
-    assert_eq!(calls[1]["call_path"], "tools/t2-r1-call1-call.txt");
-    assert_eq!(calls[1]["result_path"], "tools/t2-r1-call1-result.txt");
+    assert_eq!(calls[1]["call_path"], "tools/t2-r1-call1-call.md");
+    assert_eq!(calls[1]["result_path"], "tools/t2-r1-call1-result.md");
 }
 
 #[test]
@@ -953,6 +960,286 @@ fn codex_bundle_reports_missing_ids_without_inventing_them() {
     assert!(!transcript.contains("call_id"));
 }
 
+fn write_codex_rollout(temp: &TestDir, name: &str, rows: &[Value]) -> PathBuf {
+    let path = temp.0.join(name);
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&row.to_string());
+        text.push('\n');
+    }
+    fs::write(&path, text).unwrap();
+    path
+}
+
+fn codex_assistant(seq: u64, sampled: u64, response: &str, text: &str) -> Value {
+    json!({
+        "type": "response_item",
+        "timestamp": format!("2026-12-29T16:00:{:02}.000Z", seq % 60),
+        "metadata": {"history_sequence": seq, "sampled_through_sequence": sampled},
+        "payload": {
+            "type": "message", "role": "assistant", "phase": "final_answer",
+            "id": format!("assistant-{response}"), "response_id": response,
+            "content": [{"type": "output_text", "text": text}]
+        }
+    })
+}
+
+fn codex_usage(response: &str, turn: &str) -> Value {
+    json!({
+        "type": "token_usage_record",
+        "timestamp": "2026-12-29T16:00:05.000Z",
+        "payload": {
+            "response_id": response, "turn_id": turn,
+            "usage": {
+                "input_tokens": 10, "cached_input_tokens": 0,
+                "cache_write_input_tokens": 0, "output_tokens": 2,
+                "reasoning_output_tokens": 0, "total_tokens": 12
+            }
+        }
+    })
+}
+
+#[test]
+fn codex_bundle_wait_title_unknown_metrics_and_markdown_spills() {
+    let temp = TestDir::new();
+    let long_prompt = format!("{}\nsecond line should stay out of title", "A".repeat(100));
+    let long_cell = "c".repeat(70);
+    let long_arguments = format!("{{\"cell_id\":\"{long_cell}\"}}");
+    let rows = vec![
+        json!({
+            "type": "session_meta", "timestamp": "2026-12-29T16:00:00.000Z",
+            "payload": {
+                "id": "wait-fixture", "session_id": "wait-fixture",
+                "timestamp": "2026-12-29T16:00:00.000Z", "cwd": "/fixture",
+                "model_provider": "fixture-provider",
+                "base_instructions": {"text": "Base wait rules."}
+            }
+        }),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.010Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.020Z",
+            "metadata": {"history_sequence": 1, "sampled_through_sequence": 0},
+            "payload": {
+                "type": "additional_tools", "role": "developer", "id": "tools-1",
+                "tools": [{"type": "function", "name": "wait", "description": "Wait"}]
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.030Z",
+            "payload": {
+                "type": "message", "role": "user", "id": "user-1",
+                "content": [{"type": "input_text", "text": long_prompt}]
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.040Z",
+            "metadata": {"history_sequence": 2, "sampled_through_sequence": 1, "response_id": "resp-1"},
+            "payload": {
+                "type": "function_call", "call_id": "call-short", "name": "wait",
+                "arguments": "{\"cell_id\":\"g2:28\"}"
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.050Z",
+            "metadata": {"history_sequence": 3, "sampled_through_sequence": 1, "turn_id": "turn-1"},
+            "payload": {"type":"function_call_output","call_id":"call-short","output":"done short"}
+        }),
+        codex_usage("resp-1", "turn-1"),
+        codex_assistant(4, 1, "resp-2", "First answer."),
+        codex_usage("resp-2", "turn-1"),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.100Z","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":50}}),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.200Z","payload":{"type":"task_started","turn_id":"turn-2"}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.210Z",
+            "payload": {
+                "type": "message", "role": "user", "id": "user-2",
+                "content": [{"type": "input_text", "text": "Second prompt"}]
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.220Z",
+            "metadata": {"history_sequence": 4, "sampled_through_sequence": 2, "response_id": "resp-3"},
+            "payload": {
+                "type": "function_call", "call_id": "call-long", "name": "wait",
+                "arguments": long_arguments
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.230Z",
+            "metadata": {"history_sequence": 5, "sampled_through_sequence": 2, "turn_id": "turn-2"},
+            "payload": {
+                "type": "function_call_output", "call_id": "call-long",
+                "output": "line one\nline two\nline three\nline four\n"
+            }
+        }),
+        codex_usage("resp-3", "turn-2"),
+        codex_assistant(6, 2, "resp-4", "Second answer."),
+        codex_usage("resp-4", "turn-2"),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.300Z","payload":{"type":"task_complete","turn_id":"turn-2","duration_ms":50}}),
+    ];
+    let input = write_codex_rollout(&temp, "rollout-wait.jsonl", &rows);
+    let output = bundle::read(&input)
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    let title = format!("{}\u{2026}", "A".repeat(79));
+    assert!(transcript.starts_with(&format!("# {title}\n\n")));
+    assert!(!transcript.lines().next().unwrap().contains("second line"));
+    assert_eq!(transcript.matches("**Tools:** `wait` · call1").count(), 2);
+    assert!(!transcript.contains("\"cell_id\""));
+    assert!(!transcript.contains("exit ?"));
+    assert!(!transcript.contains("\\\n"));
+    assert!(transcript.contains("[t2-r1-call1-call](tools/t2-r1-call1-call.md)"));
+    assert!(transcript.contains("[t2-r1-call1-result](tools/t2-r1-call1-result.md)"));
+    assert_eq!(
+        fs::read(output.join("tools/t2-r1-call1-call.md")).unwrap(),
+        long_arguments.as_bytes()
+    );
+    assert_eq!(
+        fs::read(output.join("tools/t2-r1-call1-result.md")).unwrap(),
+        b"line one\nline two\nline three\nline four\n"
+    );
+    let manifest = json_file(&output.join("manifest.json"));
+    assert_eq!(manifest["title"], title);
+    let calls = manifest["calls"].as_array().unwrap();
+    assert_eq!(calls[0]["call_inline"], true);
+    assert!(calls[0]["call_path"].is_null());
+    assert_eq!(calls[1]["call_inline"], false);
+    assert_eq!(calls[1]["call_path"], "tools/t2-r1-call1-call.md");
+    assert_eq!(calls[1]["result_path"], "tools/t2-r1-call1-result.md");
+}
+
+#[test]
+fn codex_system_variants_ignore_volatile_developer_instructions() {
+    let temp = TestDir::new();
+    let rows = vec![
+        json!({
+            "type": "session_meta", "timestamp": "2026-12-29T16:00:00.000Z",
+            "payload": {
+                "id": "variant-fixture", "session_id": "variant-fixture",
+                "timestamp": "2026-12-29T16:00:00.000Z", "cwd": "/fixture",
+                "model_provider": "fixture-provider",
+                "base_instructions": {"text": "Base variant rules."}
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.010Z",
+            "metadata": {"history_sequence": 1, "sampled_through_sequence": 0},
+            "payload": {
+                "type": "additional_tools", "role": "developer", "id": "tools-1",
+                "tools": [{"type": "function", "name": "first_tool"}]
+            }
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.020Z",
+            "payload": {
+                "type": "message", "role": "developer", "id": "dev-1",
+                "content": [{"type": "input_text", "text": "<command_sessions>running 1</command_sessions>"}]
+            }
+        }),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.030Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.040Z",
+            "payload": {"type":"message","role":"user","id":"user-1","content":[{"type":"input_text","text":"First request."}]}
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.050Z",
+            "metadata": {"history_sequence": 2, "sampled_through_sequence": 1},
+            "payload": {"type":"reasoning","response_id":"resp-1","id":"reason-1","summary":[],"encrypted_content":"opaque-1"}
+        }),
+        codex_assistant(3, 1, "resp-1", "First answer."),
+        codex_usage("resp-1", "turn-1"),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.100Z","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":10}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.150Z",
+            "payload": {
+                "type": "message", "role": "developer", "id": "dev-2",
+                "content": [{"type": "input_text", "text": "<command_sessions>running 2</command_sessions>"}]
+            }
+        }),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.160Z","payload":{"type":"task_started","turn_id":"turn-2"}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.170Z",
+            "payload": {"type":"message","role":"user","id":"user-2","content":[{"type":"input_text","text":"Second request."}]}
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.180Z",
+            "metadata": {"history_sequence": 4, "sampled_through_sequence": 2},
+            "payload": {"type":"reasoning","response_id":"resp-2","id":"reason-2","summary":[],"encrypted_content":"opaque-2"}
+        }),
+        codex_assistant(5, 2, "resp-2", "Second answer."),
+        codex_usage("resp-2", "turn-2"),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.200Z","payload":{"type":"task_complete","turn_id":"turn-2","duration_ms":10}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.250Z",
+            "metadata": {"history_sequence": 4, "sampled_through_sequence": 3},
+            "payload": {
+                "type": "additional_tools", "role": "developer", "id": "tools-2",
+                "tools": [{"type": "function", "name": "second_tool"}]
+            }
+        }),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.260Z","payload":{"type":"task_started","turn_id":"turn-3"}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.270Z",
+            "payload": {"type":"message","role":"user","id":"user-3","content":[{"type":"input_text","text":"Third request."}]}
+        }),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.280Z",
+            "metadata": {"history_sequence": 7, "sampled_through_sequence": 4},
+            "payload": {"type":"reasoning","response_id":"resp-3","id":"reason-3","summary":[{"type":"summary_text","text":"Readable third thought."}]}
+        }),
+        codex_assistant(8, 4, "resp-3", "Third answer."),
+        codex_usage("resp-3", "turn-3"),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.300Z","payload":{"type":"task_complete","turn_id":"turn-3","duration_ms":10}}),
+    ];
+    let input = write_codex_rollout(&temp, "rollout-variants.jsonl", &rows);
+    let output = bundle::read(&input)
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    assert_eq!(
+        transcript
+            .matches("Thinking unavailable (encrypted).")
+            .count(),
+        1
+    );
+    assert!(transcript
+        .split("## Turn 1 · Round 1")
+        .next()
+        .unwrap()
+        .contains("Thinking unavailable (encrypted)."));
+    assert!(transcript.contains("**Thinking:** [t3-r1-thinking](narration/t3-r1-thinking.md)"));
+    assert_eq!(
+        fs::read(output.join("narration/t3-r1-thinking.md")).unwrap(),
+        b"Readable third thought."
+    );
+    let manifest = json_file(&output.join("manifest.json"));
+    let rounds = manifest["rounds"].as_array().unwrap();
+    assert_eq!(
+        rounds
+            .iter()
+            .map(|round| round["system"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["system.md", "system.md", "system-v2.md"]
+    );
+    for round in &rounds[..2] {
+        assert!(round.get("fidelity_notes").is_none());
+    }
+    assert!(!output.join("system-v3.md").exists());
+    assert!(fs::read_to_string(output.join("system.md"))
+        .unwrap()
+        .contains("first_tool"));
+    assert!(fs::read_to_string(output.join("system-v2.md"))
+        .unwrap()
+        .contains("second_tool"));
+    assert_eq!(
+        manifest["fidelity_notes"],
+        json!([{"item":"Thinking","reason":"encrypted"}])
+    );
+}
+
 #[test]
 fn codex_slicing_only_ndjson_and_byte_caps_match_gev_behavior() {
     let fixture = Path::new(CODEX_BUNDLE_FIXTURE);
@@ -978,7 +1265,8 @@ fn codex_slicing_only_ndjson_and_byte_caps_match_gev_behavior() {
     let failed = stdout(codex_command(fixture).args(["--only", "failures"]));
     assert_eq!(round_headings(&failed), ["## Turn 2 · Round 1"]);
     assert!(failed.contains("**User:** Second request."));
-    assert!(failed.contains("call1 exit ? / ?"));
+    assert!(failed.contains("· call1\n"));
+    assert!(!failed.contains("exit ?"));
 
     let selected_bundle = TestDir::new();
     let destination = selected_bundle.0.join("selected");

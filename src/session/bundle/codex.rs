@@ -139,8 +139,21 @@ pub(super) fn first_user_message(session: &Session) -> Option<String> {
 
 pub(super) fn title(session: &Session) -> Option<String> {
     let text = first_user_message(session)?;
-    let normalized = crate::session::single_line_title(&text);
-    (!normalized.is_empty()).then_some(normalized)
+    let first_line = text.lines().next().unwrap_or(text.as_str());
+    let normalized = crate::session::single_line_title(first_line);
+    if normalized.is_empty() {
+        return None;
+    }
+    const TITLE_CHARS: usize = 80;
+    if normalized.chars().count() <= TITLE_CHARS {
+        return Some(normalized);
+    }
+    let mut short: String = normalized
+        .chars()
+        .take(TITLE_CHARS.saturating_sub(1))
+        .collect();
+    short.push('…');
+    Some(short)
 }
 
 fn session_meta(session: &Session) -> Option<&Value> {

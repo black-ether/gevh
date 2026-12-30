@@ -282,20 +282,27 @@ impl Export {
                 ..
             } = evidence.details(session, saved, payloads);
             let call_inline = index == 0 && call.as_deref().is_some_and(command_fits);
+            let wait_name = call
+                .as_deref()
+                .and_then(|raw| wait_display_name(label, raw));
             let call_path = match call {
                 Some(call) if call_inline => {
-                    summary.push(inline_code(&call));
+                    summary.push(inline_code(wait_name.unwrap_or(call.as_str())));
                     None
                 }
                 Some(call) => {
                     if index == 0 {
-                        summary.push(inline_code(&command_preview(&call)));
+                        if let Some(name) = wait_name {
+                            summary.push(inline_code(name));
+                        } else {
+                            summary.push(inline_code(&command_preview(&call)));
+                        }
                     }
                     if !self.bundled {
                         inline_results.push((format!("{address}-call"), call));
                         None
                     } else {
-                        let path = format!("tools/{address}-call.txt");
+                        let path = format!("tools/{address}-call.md");
                         links.push(link(&path));
                         self.spill(
                             path.clone(),
@@ -314,9 +321,15 @@ impl Export {
                     None
                 }
             };
-            let exit = exit_code.map_or_else(|| "?".into(), |code| code.to_string());
-            let duration = duration_ms.map_or_else(|| "?".into(), |ms| seconds(ms.into()));
-            summary.push(format!("call{number} exit {exit} / {duration}"));
+            let call_segment = match (exit_code, duration_ms) {
+                (None, None) => format!("call{number}"),
+                (exit, duration) => {
+                    let exit = exit.map_or_else(|| "?".into(), |code| code.to_string());
+                    let duration = duration.map_or_else(|| "?".into(), |ms| seconds(ms.into()));
+                    format!("call{number} exit {exit} / {duration}")
+                }
+            };
+            summary.push(call_segment);
 
             let mut result_inline = false;
             let result_path = result.and_then(|bytes| {
@@ -333,7 +346,7 @@ impl Export {
                     result_inline = true;
                     return None;
                 }
-                let path = format!("tools/{address}-result.txt");
+                let path = format!("tools/{address}-result.md");
                 links.push(link(&path));
                 self.spill(path.clone(), "result", bytes, exit_code, duration_ms);
                 Some(path)
@@ -355,11 +368,11 @@ impl Export {
                 fidelity_notes,
             });
         }
-        write!(body, "**Tools:** {}", summary.join(" · ")).unwrap();
+        writeln!(body, "**Tools:** {}", summary.join(" · ")).unwrap();
         if !links.is_empty() {
-            write!(body, "\\\n{}", links.join(" · ")).unwrap();
+            writeln!(body, "\n{}", links.join(" · ")).unwrap();
         }
-        body.push_str("\n\n");
+        body.push('\n');
         body.push_str(&unavailable);
         for (address, result) in inline_results {
             writeln!(body, "{address}\n").unwrap();
@@ -505,6 +518,17 @@ fn inline_result(bytes: &[u8]) -> Option<&str> {
         && text.chars().count() <= RESULT_CHARS
         && !text.contains('\0'))
     .then_some(text)
+}
+
+fn wait_display_name<'a>(label: &'a str, raw: &str) -> Option<&'a str> {
+    let name = label.trim();
+    if !name.eq_ignore_ascii_case("wait") && !name.eq_ignore_ascii_case("poll") {
+        return None;
+    }
+    let Value::Object(map) = serde_json::from_str::<Value>(raw).ok()? else {
+        return None;
+    };
+    (map.contains_key("cell_id") || map.contains_key("session_id")).then_some(name)
 }
 
 fn command_preview(text: &str) -> String {

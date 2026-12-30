@@ -191,9 +191,16 @@ impl Export {
         path
     }
     fn system_codex(&mut self, parts: &codex::SystemParts) -> String {
-        let hash = digest(
-            &serde_json::to_vec(&(&parts.messages, &parts.tools)).expect("JSON system payload"),
-        );
+        // Developer instructions carry per-round volatile state such as
+        // <command_sessions>. Variant identity follows only base instructions
+        // and tools, so those changing notes do not spill duplicate files.
+        let base: Vec<_> = parts
+            .messages
+            .iter()
+            .filter(|(role, _)| role != "developer")
+            .collect();
+        let hash =
+            digest(&serde_json::to_vec(&(&base, &parts.tools)).expect("JSON system payload"));
         if let Some(path) = self.systems.get(&hash) {
             return path.clone();
         }
@@ -668,6 +675,7 @@ struct RoundText {
     answers: Vec<Passage>,
     thinking: Option<Passage>,
     answer_source: Option<&'static str>,
+    encrypted_reasoning: bool,
 }
 
 struct RoundEvidence<'a> {
@@ -802,12 +810,18 @@ fn round_text(
             text,
             lines: reasoning.lines,
         });
+        if reasoning
+            .unavailable
+            .iter()
+            .any(|reason| matches!(reason, Unavailable::Encrypted))
+        {
+            result.encrypted_reasoning = true;
+        }
         if let Some(reason) = reasoning
             .unavailable
             .iter()
             .copied()
-            .find(|reason| matches!(reason, Unavailable::Encrypted))
-            .or_else(|| reasoning.unavailable.first().copied())
+            .find(|reason| !matches!(reason, Unavailable::Encrypted))
         {
             evidence
                 .fidelity_notes
@@ -912,6 +926,7 @@ fn render_markdown(
         Vec::new()
     };
     let mut next_compaction = 0;
+    let mut encrypted_reasoning = false;
 
     for (turn, rounds) in &turns {
         let mut stats = TurnStats::default();
@@ -993,6 +1008,9 @@ fn render_markdown(
             } else {
                 RoundText::default()
             };
+            if text.encrypted_reasoning {
+                encrypted_reasoning = true;
+            }
             if let Some(user) = text.user {
                 writeln!(body, "\u{f007} **User:** {}\n", user.text).unwrap();
             }
@@ -1244,15 +1262,18 @@ fn render_markdown(
     }
     let usage_line = usage.summary();
     if slice.whole_round() && !usage_line.is_empty() {
-        write!(transcript, "\\\n{usage_line}").unwrap();
+        write!(transcript, "\n{usage_line}").unwrap();
     }
     if let Some((input, window)) = peak.filter(|_| slice.whole_round()) {
-        write!(transcript, "\\\n{}", context_summary(input, window)).unwrap();
+        write!(transcript, "\n{}", context_summary(input, window)).unwrap();
     }
     if bundled {
         transcript.push_str("\n\n[system](system.md) · [manifest](manifest.json)\n");
     } else {
         transcript.push('\n');
+    }
+    if encrypted_reasoning {
+        transcript.push_str("\nThinking unavailable (encrypted).\n");
     }
     if !body.is_empty() {
         transcript.push('\n');
@@ -1271,8 +1292,17 @@ fn render_markdown(
         "inline_limits": { "command_chars": COMMAND_CHARS, "command_lines": 1, "result_chars": RESULT_CHARS, "result_lines": RESULT_LINES },
         "items": export.items, "rounds": export.rounds, "calls": export.calls,
     });
-    if codex && !codex::unknown_record_counts(session).is_empty() {
-        manifest["fidelity_notes"] = json!([codex::manifest_unknown_notes(session)]);
+    if codex {
+        let mut fidelity_notes = Vec::new();
+        if !codex::unknown_record_counts(session).is_empty() {
+            fidelity_notes.push(codex::manifest_unknown_notes(session));
+        }
+        if encrypted_reasoning {
+            fidelity_notes.push(json!({"item": "Thinking", "reason": "encrypted"}));
+        }
+        if !fidelity_notes.is_empty() {
+            manifest["fidelity_notes"] = json!(fidelity_notes);
+        }
     }
     if slice.is_active() {
         manifest["selection"] = slice.manifest();

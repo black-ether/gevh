@@ -64,14 +64,22 @@ pub(super) fn render(
         row["model"].clone()
     };
     let harness = if codex { "codex" } else { "gev" };
-    push(
-        &mut out,
-        json!({
-            "type": "session", "address": "session", "source_ids": ids, "harness": harness,
-            "session": id, "title": title, "started_at": start.and_then(|record| record.observed_at.as_deref()),
-            "provider": provider, "model": model,
-        }),
-    );
+    let encrypted_reasoning = codex
+        && turns.values().flatten().any(|&round| {
+            codex::round_reasoning(session, round)
+                .unavailable
+                .iter()
+                .any(|reason| matches!(reason, super::capture::Unavailable::Encrypted))
+        });
+    let mut session_row = json!({
+        "type": "session", "address": "session", "source_ids": ids, "harness": harness,
+        "session": id, "title": title, "started_at": start.and_then(|record| record.observed_at.as_deref()),
+        "provider": provider, "model": model,
+    });
+    if encrypted_reasoning {
+        session_row["fidelity_notes"] = json!([{"item": "Thinking", "reason": "encrypted"}]);
+    }
+    push(&mut out, session_row);
 
     for (&turn, rounds) in &turns {
         for (index, &round) in rounds.iter().enumerate() {

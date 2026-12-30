@@ -374,7 +374,8 @@ fn codex_rollout_files(root: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn codex_title(text: &str) -> Option<String> {
-    let normalized = crate::session::single_line_title(text);
+    let first_line = text.lines().next().unwrap_or(text);
+    let normalized = crate::session::single_line_title(first_line);
     if normalized.is_empty() {
         return None;
     }
