@@ -1,4 +1,4 @@
-use super::super::semantic::{Command, Content};
+use super::super::semantic::{Command, Content, Status};
 use super::{
     gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export, FidelityNote,
     Observation, Payloads, SavedSession, Session, SourceIds, Unavailable, COMMAND_CHARS,
@@ -34,6 +34,146 @@ pub(super) enum CallEvidence<'a> {
     },
 }
 
+impl CallEvidence<'_> {
+    pub fn failed(&self) -> bool {
+        match self {
+            Self::Execution(execution) => {
+                execution.status() == Status::Failed
+                    || execution
+                        .commands()
+                        .any(|command| command.status() == Status::Failed)
+            }
+            Self::Anonymous { call, .. } => super::slice::is_error(call),
+        }
+    }
+}
+
+pub(super) struct CallDetails<'a> {
+    pub call: Option<String>,
+    pub label: &'a str,
+    pub result: Option<Vec<u8>>,
+    pub tool_call_id: Option<String>,
+    pub source_ids: SourceIds,
+    pub result_source_ids: SourceIds,
+    pub exit_code: Option<i64>,
+    pub duration_ms: Option<u64>,
+    pub fidelity_notes: Vec<FidelityNote>,
+}
+
+impl<'a> CallEvidence<'a> {
+    pub fn details(
+        self,
+        session: &Session,
+        saved: &SavedSession,
+        payloads: &Payloads,
+    ) -> CallDetails<'a> {
+        let (execution, call, label, records) = match self {
+            Self::Execution(execution) => (
+                Some(execution),
+                call_text(execution),
+                execution
+                    .invocation()
+                    .and_then(|call| call["name"].as_str())
+                    .unwrap_or("Tool"),
+                execution.records(),
+            ),
+            Self::Anonymous { event, call } => (
+                None,
+                recorded_call_text(call),
+                call["name"].as_str().unwrap_or("Tool"),
+                std::slice::from_ref(event),
+            ),
+        };
+        let commands: Vec<_> = execution
+            .into_iter()
+            .flat_map(|execution| execution.commands())
+            .collect();
+        let source_records = || {
+            records
+                .iter()
+                .chain(commands.iter().flat_map(|command| command.records()))
+        };
+        let invocation_id =
+            source_records().find_map(|record| id(record.native.get("invocation_id")?));
+        let tool_call_id = execution.and_then(|execution| execution.call_id());
+        let mut fidelity_notes = Vec::new();
+        let end = commands
+            .iter()
+            .flat_map(|command| command.records())
+            .filter(|record| record.event == "execution_end")
+            .last();
+        let exit_code = end.and_then(|record| record.native.get("exit_code")?.as_i64());
+        let duration_ms = end.and_then(|record| record.duration_ms).or_else(|| {
+            execution?
+                .records()
+                .iter()
+                .rev()
+                .find_map(|record| record.duration_ms)
+        });
+        if call.is_none() {
+            let reason = records
+                .iter()
+                .filter(|record| record.event == "request_end")
+                .find_map(|record| payloads.unavailable.get(&record.line))
+                .copied()
+                .unwrap_or(Unavailable::Missing);
+            fidelity_notes.push(FidelityNote::new("Tool call", reason));
+        }
+        let artifact = end.and_then(|record| record.native.get("artifact"));
+        let state_path = saved.artifact(invocation_id.as_deref(), tool_call_id.as_deref());
+        let artifact_bytes = saved.artifact_bytes(
+            state_path,
+            artifact.and_then(|value| value["path"].as_str()),
+        );
+        let missing_artifact =
+            (state_path.is_some() || artifact.is_some()) && artifact_bytes.is_none();
+        if missing_artifact {
+            fidelity_notes.push(FidelityNote::new("Overflow artifact", Unavailable::Missing));
+        }
+        let retrieval_issue = records
+            .iter()
+            .find(|record| record.event == "retrieval")
+            .and_then(|record| payloads.unavailable.get(&record.line))
+            .copied();
+        let result = artifact_bytes
+            .or_else(|| {
+                let row = session.raw_record_value(end?.line)?;
+                row["observation"]
+                    .as_str()
+                    .map(|text| text.as_bytes().to_vec())
+            })
+            .or_else(|| {
+                execution?
+                    .result()
+                    .map(|value| value_text(value).into_owned().into_bytes())
+            });
+        if let Some(reason) = retrieval_issue {
+            fidelity_notes.push(FidelityNote::new("Retrieval payload", reason));
+        } else if result.is_none() && !missing_artifact {
+            fidelity_notes.push(FidelityNote::new("Tool result", Unavailable::Missing));
+        }
+        CallDetails {
+            call,
+            label,
+            result,
+            tool_call_id,
+            exit_code,
+            duration_ms,
+            fidelity_notes,
+            source_ids: source_ids(session, source_records()),
+            result_source_ids: source_ids(
+                session,
+                source_records().filter(|record| {
+                    matches!(
+                        record.event.as_str(),
+                        "execution_end" | "native_result" | "retrieval"
+                    )
+                }),
+            ),
+        }
+    }
+}
+
 impl Export {
     pub(super) fn tools(
         &mut self,
@@ -54,49 +194,17 @@ impl Export {
         for (index, evidence) in calls.into_iter().enumerate() {
             let number = index + 1;
             let address = format!("{}-call{number}", round.unwrap_or("unassociated"));
-            let (execution, call, label, records) = match evidence {
-                CallEvidence::Execution(execution) => (
-                    Some(execution),
-                    call_text(execution),
-                    execution
-                        .invocation()
-                        .and_then(|call| call["name"].as_str())
-                        .unwrap_or("Tool"),
-                    execution.records(),
-                ),
-                CallEvidence::Anonymous { event, call } => (
-                    None,
-                    recorded_call_text(call),
-                    call["name"].as_str().unwrap_or("Tool"),
-                    std::slice::from_ref(event),
-                ),
-            };
-            let commands: Vec<_> = execution
-                .into_iter()
-                .flat_map(|execution| execution.commands())
-                .collect();
-            let source_records = || {
-                records
-                    .iter()
-                    .chain(commands.iter().flat_map(|command| command.records()))
-            };
-            let invocation_id =
-                source_records().find_map(|record| id(record.native.get("invocation_id")?));
-            let tool_call_id = execution.and_then(|execution| execution.call_id());
-            let mut fidelity_notes = Vec::new();
-            let end = commands
-                .iter()
-                .flat_map(|command| command.records())
-                .filter(|record| record.event == "execution_end")
-                .last();
-            let exit_code = end.and_then(|record| record.native.get("exit_code")?.as_i64());
-            let duration_ms = end.and_then(|record| record.duration_ms).or_else(|| {
-                execution?
-                    .records()
-                    .iter()
-                    .rev()
-                    .find_map(|record| record.duration_ms)
-            });
+            let CallDetails {
+                call,
+                label,
+                result,
+                tool_call_id,
+                source_ids,
+                exit_code,
+                duration_ms,
+                fidelity_notes,
+                ..
+            } = evidence.details(session, saved, payloads);
             let call_inline = index == 0 && call.as_deref().is_some_and(command_fits);
             let call_path = match call {
                 Some(call) if call_inline => {
@@ -107,25 +215,23 @@ impl Export {
                     if index == 0 {
                         summary.push(inline_code(&command_preview(&call)));
                     }
-                    let path = format!("tools/{address}-call.txt");
-                    links.push(link(&path));
-                    self.spill(
-                        path.clone(),
-                        "call",
-                        call.into_bytes(),
-                        exit_code,
-                        duration_ms,
-                    );
-                    Some(path)
+                    if !self.bundled {
+                        inline_results.push((format!("{address}-call"), call));
+                        None
+                    } else {
+                        let path = format!("tools/{address}-call.txt");
+                        links.push(link(&path));
+                        self.spill(
+                            path.clone(),
+                            "call",
+                            call.into_bytes(),
+                            exit_code,
+                            duration_ms,
+                        );
+                        Some(path)
+                    }
                 }
                 None => {
-                    let reason = records
-                        .iter()
-                        .filter(|record| record.event == "request_end")
-                        .find_map(|record| payloads.unavailable.get(&record.line))
-                        .copied()
-                        .unwrap_or(Unavailable::Missing);
-                    fidelity_notes.push(FidelityNote::new("Tool call", reason));
                     if index == 0 {
                         summary.push(label.to_owned());
                     }
@@ -136,43 +242,18 @@ impl Export {
             let duration = duration_ms.map_or_else(|| "?".into(), |ms| seconds(ms.into()));
             summary.push(format!("call{number} exit {exit} / {duration}"));
 
-            let artifact = end.and_then(|record| record.native.get("artifact"));
-            let state_path = saved.artifact(invocation_id.as_deref(), tool_call_id.as_deref());
-            let artifact_bytes = saved.artifact_bytes(
-                state_path,
-                artifact.and_then(|value| value["path"].as_str()),
-            );
-            let missing_artifact =
-                (state_path.is_some() || artifact.is_some()) && artifact_bytes.is_none();
-            if missing_artifact {
-                fidelity_notes.push(FidelityNote::new("Overflow artifact", Unavailable::Missing));
-            }
-            let retrieval_issue = records
-                .iter()
-                .find(|record| record.event == "retrieval")
-                .and_then(|record| payloads.unavailable.get(&record.line))
-                .copied();
-            let result = artifact_bytes
-                .or_else(|| {
-                    let row = session.raw_record_value(end?.line)?;
-                    row["observation"]
-                        .as_str()
-                        .map(|text| text.as_bytes().to_vec())
-                })
-                .or_else(|| {
-                    execution?
-                        .result()
-                        .map(|value| value_text(value).into_owned().into_bytes())
-                });
-            if let Some(reason) = retrieval_issue {
-                fidelity_notes.push(FidelityNote::new("Retrieval payload", reason));
-            } else if result.is_none() && !missing_artifact {
-                fidelity_notes.push(FidelityNote::new("Tool result", Unavailable::Missing));
-            }
             let mut result_inline = false;
             let result_path = result.and_then(|bytes| {
                 if let Some(text) = inline_result(&bytes) {
                     inline_results.push((format!("{address}-result"), text.to_owned()));
+                    result_inline = true;
+                    return None;
+                }
+                if !self.bundled {
+                    let text = String::from_utf8(bytes).unwrap_or_else(|error| {
+                        format!("Non-UTF-8 evidence (hex): {}", hex(error.as_bytes()))
+                    });
+                    inline_results.push((format!("{address}-result"), text));
                     result_inline = true;
                     return None;
                 }
@@ -181,7 +262,6 @@ impl Export {
                 self.spill(path.clone(), "result", bytes, exit_code, duration_ms);
                 Some(path)
             });
-            let source_ids = source_ids(session, source_records());
             for note in &fidelity_notes {
                 note.write(&mut unavailable, &format!("{address} · "));
             }
@@ -210,6 +290,14 @@ impl Export {
             write_fenced(body, &result, "text");
         }
     }
+}
+
+pub(super) fn hex(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len().saturating_mul(2));
+    for byte in bytes {
+        write!(text, "{byte:02x}").unwrap();
+    }
+    text
 }
 
 fn value_text(value: &Value) -> Cow<'_, str> {

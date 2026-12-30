@@ -414,3 +414,374 @@ fn transcript_cli_accepts_gev_directories_in_both_modes() {
         assert!(!missing.exists());
     }
 }
+
+const BUNDLE_FIXTURE: &str = "tests/fixtures/gev/bundle";
+const COMPLETENESS_FIXTURE: &str = "tests/fixtures/gev/completeness";
+
+fn export_cli(input: impl AsRef<Path>) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+    command
+        .args(["--session", "gev"])
+        .arg(input.as_ref())
+        .arg("--export-transcript");
+    command
+}
+
+fn stdout(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn round_headings(markdown: &str) -> Vec<&str> {
+    markdown
+        .lines()
+        .filter(|line| line.starts_with("## Turn "))
+        .collect()
+}
+
+fn addresses(rows: &Value) -> Vec<&str> {
+    rows.as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["address"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn select_turn_round_and_inclusive_range_preserve_bundle_addresses() {
+    for (select, expected) in [
+        ("t2", vec!["## Turn 2 · Round 1"]),
+        ("t1-r2", vec!["## Turn 1 · Round 2"]),
+        (
+            "t1-r2..r3",
+            vec!["## Turn 1 · Round 2", "## Turn 1 · Round 3"],
+        ),
+    ] {
+        let single = stdout(export_cli(BUNDLE_FIXTURE).args(["--select", select]));
+        assert_eq!(round_headings(&single), expected, "{select}");
+    }
+    let temp = TestDir::new();
+    let destination = temp.0.join("selected");
+    stdout(
+        export_cli(BUNDLE_FIXTURE)
+            .args(["--bundle", "--select", "t2, t1-r1..r2,t1-r2", "--output"])
+            .arg(&destination),
+    );
+    let manifest = json_file(&destination.join("manifest.json"));
+    assert_eq!(
+        manifest["selection"],
+        json!({"select":["t2","t1-r1..r2","t1-r2"], "only":null})
+    );
+    assert_eq!(addresses(&manifest["rounds"]), ["t1-r1", "t1-r2", "t2-r1"]);
+    assert_eq!(
+        addresses(&manifest["calls"]),
+        ["t1-r1-call1", "t1-r1-call2", "t1-r2-call1"]
+    );
+    assert!(destination.join("system.md").is_file());
+    assert!(!destination.join("system-v3.md").exists());
+    let transcript = fs::read_to_string(destination.join("transcript.md")).unwrap();
+    for event in Parser::new(&transcript) {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event {
+            assert!(destination.join(dest_url.as_ref()).is_file(), "{dest_url}");
+        }
+    }
+    let unknown_dest = temp.0.join("unknown");
+    for address in ["t9", "t1-r9", "t1-r1..r9", "t1-r3..r1"] {
+        let output = export_cli(BUNDLE_FIXTURE)
+            .args(["--bundle", "--select", address, "--output"])
+            .arg(&unknown_dest)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            error.contains("unknown transcript address") && error.contains(address),
+            "{error}"
+        );
+        assert!(!unknown_dest.exists());
+    }
+}
+
+#[test]
+fn only_modes_project_narration_and_tools_or_keep_whole_failed_rounds() {
+    let temp = TestDir::new();
+    let destination = temp.0.join("narration");
+    stdout(
+        export_cli(BUNDLE_FIXTURE)
+            .args([
+                "--bundle",
+                "--select",
+                "t1",
+                "--only",
+                "narration",
+                "--output",
+            ])
+            .arg(&destination),
+    );
+    let manifest = json_file(&destination.join("manifest.json"));
+    assert_eq!(manifest["selection"]["only"], "narration");
+    assert!(addresses(&manifest["calls"]).is_empty());
+    assert!(destination.join("narration/t1-r1-thinking.md").is_file());
+    assert!(!destination.join("tools").exists());
+    let narration = fs::read_to_string(destination.join("transcript.md")).unwrap();
+    for text in [
+        "**User:** Inspect the fixture.",
+        "**Agent:** Checking **the fixture**.",
+        "Here is the final line.",
+        "[t1-r1-thinking](narration/t1-r1-thinking.md)",
+    ] {
+        assert!(narration.contains(text), "{text}");
+    }
+    for text in ["**Tools:**", "echo short", "↓", "Continue."] {
+        assert!(!narration.contains(text), "{text}");
+    }
+    let single =
+        stdout(export_cli(BUNDLE_FIXTURE).args(["--select", "t1-r1", "--only", "narration"]));
+    assert!(single.contains("[t1-r1-thinking](#t1-r1-thinking)"));
+    assert!(single.contains("First thought."));
+
+    let tools =
+        stdout(export_cli(BUNDLE_FIXTURE).args(["--select", "t1-r1..r2", "--only", "tools"]));
+    for text in [
+        "**Tools:**",
+        "echo short",
+        "t1-r2-call1-result",
+        "A\nB\nC\nD\n",
+    ] {
+        assert!(tools.contains(text), "{text}");
+    }
+    for text in [
+        "**Agent:**",
+        "**User:**",
+        "**Thinking:**",
+        "Checking **",
+        "↓",
+    ] {
+        assert!(!tools.contains(text), "{text}");
+    }
+
+    let failed = temp.0.join("failed");
+    stdout(
+        export_cli(BUNDLE_FIXTURE)
+            .args(["--bundle", "--only", "failures", "--output"])
+            .arg(&failed),
+    );
+    let manifest = json_file(&failed.join("manifest.json"));
+    assert_eq!(addresses(&manifest["rounds"]), ["t1-r2"]);
+    assert_eq!(addresses(&manifest["calls"]), ["t1-r2-call1"]);
+    let transcript = fs::read_to_string(failed.join("transcript.md")).unwrap();
+    assert!(transcript.contains("Now checking the long command."));
+    assert!(transcript.contains("call1 exit 5"));
+    assert!(transcript.contains("↓7.3k(+6k)"));
+
+    let errors = stdout(
+        export_cli(COMPLETENESS_FIXTURE).args(["--only", "failures", "--select", "t1,t2,t3"]),
+    );
+    assert_eq!(
+        round_headings(&errors),
+        ["## Turn 2 · Round 1", "## Turn 3 · Round 1"]
+    );
+    assert!(errors.contains("A failed request with lost payloads."));
+    assert!(errors.contains("**Error:** `request_end`"));
+    assert!(!errors.contains("Final answer from saved state."));
+}
+
+fn ndjson_rows(text: &str) -> Vec<Value> {
+    assert!(text.ends_with('\n'));
+    text.lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn ndjson_rows_carry_addresses_recorded_ids_and_full_evidence() {
+    let rows = ndjson_rows(&stdout(
+        export_cli(BUNDLE_FIXTURE).args(["--format", "ndjson"]),
+    ));
+    assert_eq!(rows[0]["type"], "session");
+    assert_eq!(
+        rows[0]["source_ids"]["session_id"],
+        json!(["bundle-fixture"])
+    );
+    let row = |kind: &str, address: &str| {
+        rows.iter()
+            .find(|row| row["type"] == kind && row["address"] == address)
+            .unwrap()
+    };
+    assert_eq!(
+        row("round", "t1-r1")["source_ids"]["record_seq"],
+        json!([3, 4])
+    );
+    assert_eq!(
+        row("narration", "t1-r1")["source_ids"]["record_seq"],
+        json!([2])
+    );
+    assert_eq!(row("usage", "t1-r1")["usage"]["prompt_tokens"], 1300);
+    assert_eq!(
+        row("tool_call", "t1-r1-call2")["source_ids"]["provider_call_id"],
+        json!(["provider-b"])
+    );
+    assert_eq!(row("tool_call", "t1-r1-call2")["text"], "printf second");
+    assert_eq!(
+        row("tool_result", "t1-r1-call2")["source_ids"]["record_seq"],
+        json!([10])
+    );
+    assert_eq!(
+        row("tool_result", "t1-r1-call2")["text"],
+        fs::read_to_string("tests/fixtures/gev/bundle/artifacts/fixture-result.txt").unwrap()
+    );
+    assert_eq!(
+        row("error", "t1-r2")["source_ids"]["record_seq"],
+        json!([15])
+    );
+    assert_eq!(row("error", "t1-r2")["exit_code"], 5);
+    assert!(rows
+        .iter()
+        .all(|row| row["address"].is_string() && row.get("source_ids").is_some()));
+
+    let selected =
+        ndjson_rows(&stdout(export_cli(BUNDLE_FIXTURE).args([
+            "--format", "ndjson", "--select", "t1-r2", "--only", "tools",
+        ])));
+    assert_eq!(
+        selected
+            .iter()
+            .map(|row| row["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["session", "round", "tool_call", "tool_result"]
+    );
+    let anonymous = TestDir::new();
+    let input = anonymous.0.join("events.jsonl");
+    fs::write(
+        &input,
+        b"{\"kind\":\"request_end\",\"usage\":{\"prompt_tokens\":10}}\n",
+    )
+    .unwrap();
+    let rows = ndjson_rows(&stdout(export_cli(&input).args(["--format", "ndjson"])));
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .all(|row| row.get("source_ids") == Some(&Value::Null)));
+}
+
+#[test]
+fn an_error_event_without_ids_stays_with_its_recorded_round() {
+    let temp = TestDir::new();
+    let input = temp.0.join("events.jsonl");
+    let events = [
+        json!({"kind":"turn_start","turn_id":75,"question":"Keep the whole failed round."}),
+        json!({"kind":"request_start","turn_id":75,"request_id":"first"}),
+        json!({"kind":"error","message":"provider connection lost"}),
+        json!({"kind":"request_end","turn_id":75,"request_id":"first"}),
+        json!({"kind":"request_start","turn_id":75,"request_id":"second"}),
+        json!({"kind":"request_end","turn_id":75,"request_id":"second"}),
+    ];
+    fs::write(
+        &input,
+        events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let rows = ndjson_rows(&stdout(
+        export_cli(&input).args(["--format", "ndjson", "--only", "failures"]),
+    ));
+    assert_eq!(rows.iter().filter(|row| row["type"] == "round").count(), 1);
+    let error = rows.iter().find(|row| row["type"] == "error").unwrap();
+    assert_eq!(error["address"], "t1-r1");
+    assert_eq!(error["source_ids"], Value::Null);
+    assert_eq!(error["message"], "provider connection lost");
+    assert!(rows
+        .iter()
+        .any(|row| row["text"] == "Keep the whole failed round."));
+}
+
+#[test]
+fn byte_caps_keep_whole_utf8_characters_and_ndjson_lines() {
+    let legacy = stdout(export_cli(BUNDLE_FIXTURE).args(["--format", "markdown"]));
+    let marker = "[Transcript truncated]\n";
+    let multibyte = legacy.find('·').unwrap();
+    let limit = multibyte + 1 + marker.len();
+    let bounded = stdout(export_cli(BUNDLE_FIXTURE).args(["--max-bytes", &limit.to_string()]));
+    assert!(bounded.len() <= limit && bounded.ends_with(marker));
+    assert!(legacy.starts_with(bounded.strip_suffix(marker).unwrap().trim_end_matches('\n')));
+    assert!(!bounded.contains('\u{fffd}'));
+
+    let raw = stdout(export_cli(BUNDLE_FIXTURE).args(["--format", "ndjson"]));
+    let mut lines = raw.split_inclusive('\n');
+    let first = lines.next().unwrap();
+    let second = lines.next().unwrap();
+    let limit = first.len() + second.len() / 2 + "{\"type\":\"truncated\"}\n".len();
+    let temp = TestDir::new();
+    let file = temp.0.join("bounded.ndjson");
+    stdout(
+        export_cli(BUNDLE_FIXTURE)
+            .args([
+                "--format",
+                "ndjson",
+                "--max-bytes",
+                &limit.to_string(),
+                "--output",
+            ])
+            .arg(&file),
+    );
+    let bounded = fs::read_to_string(file).unwrap();
+    assert!(bounded.len() <= limit && bounded.starts_with(first));
+    let rows = ndjson_rows(&bounded);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1], json!({"type":"truncated"}));
+    let uncut = stdout(export_cli(BUNDLE_FIXTURE).args([
+        "--format",
+        "ndjson",
+        "--max-bytes",
+        &raw.len().to_string(),
+    ]));
+    assert_eq!(uncut, raw);
+    let too_small = export_cli(BUNDLE_FIXTURE)
+        .args(["--format", "ndjson", "--max-bytes", "1"])
+        .output()
+        .unwrap();
+    assert!(!too_small.status.success() && too_small.stdout.is_empty());
+}
+
+#[test]
+fn default_exports_match_pre_slice_recordings_byte_for_byte() {
+    let temp = TestDir::new();
+    let file = temp.0.join("baseline.md");
+    stdout(export_cli(BUNDLE_FIXTURE).arg("--output").arg(&file));
+    let bytes = fs::read(file).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        "6564f244e04ee04c5b9aa81139022f41d38771d62be9bc8880799e06abde4a79"
+    );
+    let bundle = temp.0.join("baseline");
+    stdout(
+        export_cli(BUNDLE_FIXTURE)
+            .args(["--bundle", "--output"])
+            .arg(&bundle),
+    );
+    let manifest_bytes = fs::read(bundle.join("manifest.json")).unwrap();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(manifest_bytes)),
+        "85dcde541b371fdf548ae043b070843fbefad921b75bc6f9c3fde7d074c123f1"
+    );
+    for args in [
+        ["--format", "ndjson"],
+        ["--format", "markdown"],
+        ["--max-bytes", "500"],
+    ] {
+        let output = export_cli(BUNDLE_FIXTURE)
+            .args(["--bundle", "--output"])
+            .arg(temp.0.join("invalid"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+    }
+}

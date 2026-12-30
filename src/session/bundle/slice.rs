@@ -1,0 +1,284 @@
+use super::{RoundResource, Session};
+use serde::Serialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::io;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Only {
+    Narration,
+    Tools,
+    Failures,
+}
+
+#[derive(Default)]
+pub struct Slice {
+    selection: Vec<Selector>,
+    pub only: Option<Only>,
+}
+
+struct Selector {
+    label: String,
+    turn: usize,
+    rounds: Option<(usize, usize)>,
+}
+
+impl Selector {
+    fn parse(label: &str) -> Option<Self> {
+        let positive = |value: &str| {
+            if !value.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            value.parse::<usize>().ok().filter(|&number| number > 0)
+        };
+        let input = label.strip_prefix('t')?;
+        let (turn, rounds) = if let Some((turn, rounds)) = input.split_once("-r") {
+            let (first, last) = match rounds.split_once("..r") {
+                Some((first, last)) => (positive(first)?, positive(last)?),
+                None => {
+                    let round = positive(rounds)?;
+                    (round, round)
+                }
+            };
+            if first > last {
+                return None;
+            }
+            (turn, Some((first, last)))
+        } else {
+            (input, None)
+        };
+        Some(Self {
+            label: label.into(),
+            turn: positive(turn)?,
+            rounds,
+        })
+    }
+}
+
+fn unknown(label: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("unknown transcript address '{label}'"),
+    )
+}
+
+impl Slice {
+    pub fn parse(select: Option<&str>, only: Option<Only>) -> io::Result<Self> {
+        let mut selection = Vec::new();
+        if let Some(list) = select {
+            for label in list.split(',').map(str::trim) {
+                selection.push(Selector::parse(label).ok_or_else(|| unknown(label))?);
+            }
+        }
+        Ok(Self { selection, only })
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.selection.is_empty() || self.only.is_some()
+    }
+
+    pub(super) fn validate(
+        &self,
+        turns: &BTreeMap<usize, Vec<RoundResource<'_>>>,
+        turn_count: usize,
+    ) -> io::Result<()> {
+        for entry in &self.selection {
+            let count = turns.get(&entry.turn).map_or(0, Vec::len);
+            if (entry.turn > turn_count && count == 0)
+                || entry.rounds.is_some_and(|(_, last)| last > count)
+            {
+                return Err(unknown(&entry.label));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn includes(&self, turn: usize, round: usize) -> bool {
+        self.selection.is_empty()
+            || self.selection.iter().any(|entry| {
+                entry.turn == turn
+                    && entry
+                        .rounds
+                        .is_none_or(|(first, last)| (first..=last).contains(&round))
+            })
+    }
+
+    pub(super) fn narration(&self) -> bool {
+        self.only != Some(Only::Tools)
+    }
+
+    pub(super) fn tools(&self) -> bool {
+        self.only != Some(Only::Narration)
+    }
+
+    pub(super) fn unassociated(&self) -> bool {
+        self.selection.is_empty() && self.only != Some(Only::Failures)
+    }
+
+    pub(super) fn whole_round(&self) -> bool {
+        matches!(self.only, None | Some(Only::Failures))
+    }
+
+    pub(super) fn manifest(&self) -> Value {
+        let addresses: Vec<_> = self
+            .selection
+            .iter()
+            .map(|entry| entry.label.as_str())
+            .collect();
+        serde_json::json!({"select": addresses, "only": self.only})
+    }
+}
+
+pub(super) fn is_error(row: &Value) -> bool {
+    let kind = row["kind"].as_str().unwrap_or_default();
+    let has_error = match &row["error"] {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(text) => !text.trim().is_empty(),
+        _ => true,
+    };
+    kind == "error"
+        || kind.ends_with("_error")
+        || kind == "execution_attempt"
+        || has_error
+        || ["status", "outcome"].iter().any(|key| {
+            matches!(
+                row[key].as_str(),
+                Some("failed" | "error" | "errored" | "timeout" | "timed_out")
+            )
+        })
+        || row["exit_code"].as_i64().is_some_and(|code| code != 0)
+}
+
+type Address = (usize, usize);
+
+pub(super) struct RecordedError<'a> {
+    pub line: usize,
+    pub row: &'a Value,
+}
+
+impl RecordedError<'_> {
+    pub fn message(&self) -> &Value {
+        ["error", "message", "reason", "error_kind"]
+            .iter()
+            .find_map(|key| self.row.get(key).filter(|value| !value.is_null()))
+            .unwrap_or(&Value::Null)
+    }
+
+    pub fn write(&self, body: &mut String) {
+        let kind = self.row["kind"].as_str().unwrap_or("error");
+        write!(body, "**Error:** {}", super::inline_code(kind)).unwrap();
+        if let Some(code) = self.row["exit_code"].as_i64() {
+            write!(body, " · exit {code}").unwrap();
+        }
+        let message = self.message();
+        if !message.is_null() {
+            writeln!(
+                body,
+                " · {}",
+                message
+                    .as_str()
+                    .map_or_else(|| message.to_string(), str::to_owned)
+            )
+            .unwrap();
+        } else {
+            body.push('\n');
+        }
+        body.push('\n');
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Errors<'a> {
+    rounds: HashMap<Address, Vec<RecordedError<'a>>>,
+    pub unassociated: Vec<RecordedError<'a>>,
+}
+
+impl<'a> Errors<'a> {
+    pub fn read(session: &'a Session, turns: &BTreeMap<usize, Vec<RoundResource<'a>>>) -> Self {
+        let rows: Vec<_> = session
+            .raw_records
+            .iter()
+            .filter(|(_, row)| {
+                is_error(row)
+                    && !crate::session::id(&row["session_id"])
+                        .as_deref()
+                        .zip(session.native_id())
+                        .is_some_and(|(row, session)| row != session)
+            })
+            .collect();
+        if rows.is_empty() {
+            return Self::default();
+        }
+        let mut owned_lines = HashMap::new();
+        let mut requests = HashMap::new();
+        let mut turn_rounds = HashMap::<&str, Vec<_>>::new();
+        let mut spans = Vec::new();
+        for (&turn, rounds) in turns {
+            for (index, &round) in rounds.iter().enumerate() {
+                let address = (turn, index + 1);
+                let model = round.model();
+                let first = model.records().first().map(|record| record.line);
+                let mut last = model.records().last().map(|record| record.line);
+                if let Some(id) = round.turn() {
+                    if let Some(first) = first {
+                        turn_rounds.entry(id).or_default().push((first, address));
+                    }
+                }
+                for record in model.records() {
+                    owned_lines.insert(record.line, address);
+                    if let Some(request) =
+                        record.native.get("request_id").and_then(crate::session::id)
+                    {
+                        requests.insert((round.turn(), request), address);
+                    }
+                }
+                for activity in round.owned_activities() {
+                    for record in activity.records() {
+                        owned_lines.insert(record.line, address);
+                        last = last.max(Some(record.line));
+                    }
+                }
+                if let Some((first, last)) = first.zip(last) {
+                    spans.push((first..=last, address));
+                }
+            }
+        }
+        let mut errors = Self::default();
+        for (&line, row) in rows {
+            let turn = crate::session::id(&row["origin_turn"])
+                .or_else(|| crate::session::id(&row["turn_id"]));
+            let request = crate::session::id(&row["origin_request"])
+                .or_else(|| crate::session::id(&row["request_id"]));
+            let address = owned_lines.get(&line).copied().or_else(|| {
+                if let Some(request) = request {
+                    return requests.get(&(turn.as_deref(), request)).copied();
+                }
+                if let Some(turn) = turn {
+                    return turn_rounds
+                        .get(turn.as_str())?
+                        .iter()
+                        .rfind(|(first, _)| *first <= line)
+                        .map(|(_, address)| *address);
+                }
+                // An ID-less error belongs to a round only when it is inside
+                // exactly one recorded interval.
+                let mut matches = spans.iter().filter(|(span, _)| span.contains(&line));
+                let (_, address) = matches.next()?;
+                matches.next().is_none().then_some(*address)
+            });
+            let error = RecordedError { line, row };
+            if let Some(address) = address {
+                errors.rounds.entry(address).or_default().push(error);
+            } else {
+                errors.unassociated.push(error);
+            }
+        }
+        errors
+    }
+
+    pub fn get(&self, turn: usize, round: usize) -> &[RecordedError<'a>] {
+        self.rounds.get(&(turn, round)).map_or(&[], Vec::as_slice)
+    }
+}

@@ -1,0 +1,227 @@
+use super::slice::{Errors, RecordedError};
+use super::tools::{hex, round_calls, CallEvidence};
+use super::{
+    group_rounds, line_source_ids, round_text, saved_answer_round, source_ids, Only, Passage,
+    Payloads, RoundEvidence, SavedSession, Session, Slice,
+};
+use serde_json::{json, Value};
+use std::fmt::Write as _;
+use std::io;
+
+pub(super) fn render(
+    session: &Session,
+    saved: &SavedSession,
+    payloads: &Payloads,
+    slice: &Slice,
+) -> io::Result<String> {
+    let (turn_count, turns) = group_rounds(session);
+    slice.validate(&turns, turn_count)?;
+    let answer_round = saved_answer_round(&turns, saved, payloads);
+    let errors = if slice.whole_round() {
+        Errors::read(session, &turns)
+    } else {
+        Errors::default()
+    };
+    let mut out = String::new();
+    let start = session
+        .records
+        .iter()
+        .find(|record| record.event == "session_start");
+    let row = start
+        .and_then(|record| session.raw_record_value(record.line))
+        .unwrap_or(&Value::Null);
+    let id = session.native_id().or(saved.id.as_deref());
+    let mut ids = source_ids(session, session.records.iter());
+    if let Some(id) = id {
+        ids.get_or_insert_with(Default::default)
+            .insert("session_id", vec![json!(id)]);
+    }
+    let resolved_title = session.resolved_title();
+    let title = session
+        .metadata
+        .title
+        .text()
+        .or(saved.title.as_deref())
+        .or(resolved_title.text());
+    push(
+        &mut out,
+        json!({
+            "type": "session", "address": "session", "source_ids": ids, "harness": "gev",
+            "session": id, "title": title, "started_at": start.and_then(|record| record.observed_at.as_deref()),
+            "provider": row["provider"], "model": row["model"],
+        }),
+    );
+
+    for (&turn, rounds) in &turns {
+        for (index, &round) in rounds.iter().enumerate() {
+            let number = index + 1;
+            if !slice.includes(turn, number) {
+                continue;
+            }
+            let mut evidence = RoundEvidence::read(round, payloads);
+            let calls = if slice.tools() {
+                round_calls(
+                    session,
+                    evidence.end,
+                    evidence.response,
+                    round.executions().collect(),
+                )
+            } else {
+                Vec::new()
+            };
+            let round_errors = errors.get(turn, number);
+            if slice.only == Some(Only::Failures)
+                && round_errors.is_empty()
+                && !calls.iter().any(CallEvidence::failed)
+            {
+                continue;
+            }
+            let address = format!("t{turn}-r{number}");
+            let text = slice.narration().then(|| {
+                round_text(
+                    session,
+                    round,
+                    index,
+                    number == rounds.len(),
+                    answer_round,
+                    saved,
+                    &mut evidence,
+                )
+            });
+            let mut record = json!({
+                "type": "round", "address": address, "source_ids": source_ids(session, round.model().records()),
+                "turn": turn, "round": number,
+            });
+            if slice.whole_round() && !evidence.fidelity_notes.is_empty() {
+                record["fidelity_notes"] = json!(evidence.fidelity_notes);
+            }
+            push(&mut out, record);
+            if let Some(text) = &text {
+                if let Some(passage) = &text.user {
+                    narration(&mut out, session, &address, "user", passage, None);
+                }
+                for passage in &text.agent {
+                    narration(&mut out, session, &address, "agent", passage, None);
+                }
+                if let Some(passage) = &text.thinking {
+                    narration(&mut out, session, &address, "thinking", passage, None);
+                }
+            }
+            tool_rows(&mut out, session, saved, payloads, Some(&address), calls);
+            if let Some(text) = &text {
+                for passage in &text.answers {
+                    narration(
+                        &mut out,
+                        session,
+                        &address,
+                        "answer",
+                        passage,
+                        text.answer_source,
+                    );
+                }
+            }
+            if slice.whole_round() {
+                if let Some(usage) = round.usage_value() {
+                    push(
+                        &mut out,
+                        json!({
+                            "type":"usage", "address":address,
+                            "source_ids":source_ids(session, round.model().records().iter().filter(|record| {
+                                session.raw_record_value(record.line).is_some_and(|row| row["usage"].is_object())
+                            })),
+                            "usage":usage,
+                        }),
+                    );
+                }
+                for error in round_errors {
+                    error_row(&mut out, session, &address, error);
+                }
+            }
+        }
+    }
+    if slice.tools() && slice.unassociated() {
+        let calls = session
+            .access()
+            .executions()
+            .filter(|call| call.round_id().is_none())
+            .map(CallEvidence::Execution)
+            .collect();
+        tool_rows(&mut out, session, saved, payloads, None, calls);
+    }
+    if slice.whole_round() && slice.unassociated() {
+        for error in &errors.unassociated {
+            error_row(&mut out, session, "session", error);
+        }
+    }
+    Ok(out)
+}
+
+fn push(out: &mut String, record: Value) {
+    writeln!(out, "{record}").unwrap();
+}
+
+fn narration(
+    out: &mut String,
+    session: &Session,
+    address: &str,
+    role: &str,
+    passage: &Passage,
+    source: Option<&str>,
+) {
+    push(
+        out,
+        json!({
+            "type": "narration", "address": address, "source_ids": line_source_ids(session, passage.lines.iter().copied()),
+            "role": role, "text": passage.text, "source": source,
+        }),
+    );
+}
+
+fn tool_rows(
+    out: &mut String,
+    session: &Session,
+    saved: &SavedSession,
+    payloads: &Payloads,
+    round: Option<&str>,
+    calls: Vec<CallEvidence<'_>>,
+) {
+    for (index, evidence) in calls.into_iter().enumerate() {
+        let address = format!("{}-call{}", round.unwrap_or("unassociated"), index + 1);
+        let failed = evidence.failed();
+        let detail = evidence.details(session, saved, payloads);
+        push(
+            out,
+            json!({
+                "type": "tool_call", "address": address, "source_ids": detail.source_ids,
+                "round": round, "tool_call_id": detail.tool_call_id,
+                "name": detail.label, "text": detail.call, "failed": failed,
+            }),
+        );
+        let (text, encoding) = match detail.result {
+            Some(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => (Some(text), Some("utf8")),
+                Err(error) => (Some(hex(error.as_bytes())), Some("hex")),
+            },
+            None => (None, None),
+        };
+        push(
+            out,
+            json!({
+                "type": "tool_result", "address": address, "source_ids": detail.result_source_ids,
+                "round": round, "tool_call_id": detail.tool_call_id, "text": text, "encoding": encoding,
+                "exit_code": detail.exit_code, "duration_ms": detail.duration_ms, "fidelity_notes": detail.fidelity_notes,
+            }),
+        );
+    }
+}
+
+fn error_row(out: &mut String, session: &Session, address: &str, error: &RecordedError<'_>) {
+    push(
+        out,
+        json!({
+            "type":"error", "address":address, "source_ids":line_source_ids(session, [error.line]),
+            "kind":error.row["kind"], "status":error.row["status"], "outcome":error.row["outcome"],
+            "exit_code":error.row["exit_code"], "message":error.message(),
+        }),
+    );
+}

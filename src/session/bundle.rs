@@ -1,7 +1,9 @@
 //! Standalone gev transcript and its linked recording evidence.
 
 mod capture;
+mod ndjson;
 mod saved;
+mod slice;
 mod stats;
 mod tools;
 
@@ -17,6 +19,8 @@ use capture::{FidelityNote, Unavailable};
 use saved::SavedSession;
 use serde::Serialize;
 use serde_json::{json, Value};
+use slice::Errors;
+pub use slice::{Only, Slice};
 use stats::{context_summary, round_window, seconds, window, TurnStats, Usage};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
@@ -114,6 +118,7 @@ struct RoundIndex {
 
 #[derive(Default)]
 struct Export {
+    bundled: bool,
     bundle: Bundle,
     items: Vec<Item>,
     systems: HashMap<String, String>,
@@ -213,11 +218,29 @@ fn source_ids<'a>(
     session: &Session,
     records: impl IntoIterator<Item = &'a Observation>,
 ) -> SourceIds {
+    collect_ids(records.into_iter().map(|record| {
+        (
+            Some(record),
+            session
+                .raw_record_value(record.line)
+                .unwrap_or(&Value::Null),
+        )
+    }))
+}
+
+fn line_source_ids(session: &Session, lines: impl IntoIterator<Item = usize>) -> SourceIds {
+    collect_ids(
+        lines
+            .into_iter()
+            .filter_map(|line| Some((None, session.raw_record_value(line)?))),
+    )
+}
+
+fn collect_ids<'a>(
+    rows: impl IntoIterator<Item = (Option<&'a Observation>, &'a Value)>,
+) -> SourceIds {
     let mut ids: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-    for record in records {
-        let row = session
-            .raw_record_value(record.line)
-            .unwrap_or(&Value::Null);
+    for (record, row) in rows {
         for key in [
             "record_seq",
             "event_seq",
@@ -236,7 +259,9 @@ fn source_ids<'a>(
             "origin_turn",
             "origin_request",
         ] {
-            let value = record.native.get(key).or_else(|| row.get(key));
+            let value = record
+                .and_then(|record| record.native.get(key))
+                .or_else(|| row.get(key));
             if let Some(value) = value.filter(|value| {
                 value.as_str().is_some_and(|id| !id.is_empty()) || value.is_number()
             }) {
@@ -331,6 +356,25 @@ fn plural(count: usize, singular: &str) -> String {
 
 /// Import one gev recording, verifying its sidecars before semantic reduction.
 pub fn read(recording: &Path) -> io::Result<Bundle> {
+    read_bundle(recording, &Slice::default())
+}
+
+pub fn read_bundle(recording: &Path, slice: &Slice) -> io::Result<Bundle> {
+    let (session, saved, payloads) = read_verified(recording)?;
+    Ok(render_markdown(&session, &saved, &payloads, slice, true)?.into_bundle())
+}
+
+pub fn read_markdown(recording: &Path, slice: &Slice) -> io::Result<String> {
+    let (session, saved, payloads) = read_verified(recording)?;
+    Ok(render_markdown(&session, &saved, &payloads, slice, false)?.transcript)
+}
+
+pub fn read_ndjson(recording: &Path, slice: &Slice) -> io::Result<String> {
+    let (session, saved, payloads) = read_verified(recording)?;
+    ndjson::render(&session, &saved, &payloads, slice)
+}
+
+fn read_verified(recording: &Path) -> io::Result<(Session, SavedSession, Payloads)> {
     let recording = recording.canonicalize()?;
     let mut reader = Ingestor::new_complete("gev", &recording)?;
     reader.bundle_payloads = Some(Payloads::default());
@@ -342,7 +386,7 @@ pub fn read(recording: &Path) -> io::Result<Bundle> {
         .expect("bundle payload capture");
     let session = reader.finish();
     let saved = SavedSession::read(&session, &recording);
-    Ok(render_verified(&session, &saved, &payloads))
+    Ok((session, saved, payloads))
 }
 
 /// Render from an imported gev snapshot. Reapply its captured events with
@@ -352,7 +396,7 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
     let saved = SavedSession::read(session, &recording);
     let mut payloads = Payloads::default();
     if session.raw_records.is_empty() {
-        return render_verified(session, &saved, &payloads);
+        return render_full(session, &saved, &payloads);
     }
     let mut verified = Session {
         source: session.source.clone(),
@@ -364,7 +408,31 @@ pub fn render(session: &Session, recording: &Path) -> Bundle {
     }
     verified.raw_records.clone_from(&session.raw_records);
     gev::finish(&mut verified);
-    render_verified(&verified, &saved, &payloads)
+    render_full(&verified, &saved, &payloads)
+}
+
+fn render_full(session: &Session, saved: &SavedSession, payloads: &Payloads) -> Bundle {
+    render_markdown(session, saved, payloads, &Slice::default(), true)
+        .expect("an unfiltered export has no addresses to validate")
+        .into_bundle()
+}
+
+struct Markdown {
+    transcript: String,
+    evidence: Bundle,
+    manifest: Vec<u8>,
+}
+
+impl Markdown {
+    fn into_bundle(mut self) -> Bundle {
+        self.evidence
+            .files
+            .push(("transcript.md".into(), self.transcript.into_bytes()));
+        self.evidence
+            .files
+            .push(("manifest.json".into(), self.manifest));
+        self.evidence
+    }
 }
 
 fn final_round(round: RoundResource<'_>, response: Option<&Value>) -> bool {
@@ -395,24 +463,8 @@ fn final_round(round: RoundResource<'_>, response: Option<&Value>) -> bool {
     }
 }
 
-fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads) -> Bundle {
+fn group_rounds(session: &Session) -> (usize, BTreeMap<usize, Vec<RoundResource<'_>>>) {
     let access = session.access();
-    let mut export = Export::default();
-    let mut body = String::new();
-    let mut usage = Usage::default();
-    let mut peak = None;
-    let mut previous_system = None;
-    let start_row = session
-        .records
-        .iter()
-        .find(|record| record.event == "session_start")
-        .and_then(|record| session.raw_record_value(record.line));
-    let end_row = session
-        .records
-        .iter()
-        .rev()
-        .find(|record| record.event == "session_end")
-        .and_then(|record| session.raw_record_value(record.line));
     let mut turns: BTreeMap<usize, Vec<RoundResource<'_>>> = BTreeMap::new();
     let turn_count = access.turns().count();
     for round in access.rounds() {
@@ -425,9 +477,17 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
             .or_default()
             .push(round);
     }
+    (turn_count, turns)
+}
+
+fn saved_answer_round<'a>(
+    turns: &BTreeMap<usize, Vec<RoundResource<'a>>>,
+    saved: &SavedSession,
+    payloads: &Payloads,
+) -> Option<&'a str> {
     // last_answer survives later errors. Resolve one terminal round in the
     // saved snapshot rather than backfilling each gap in the recording.
-    let saved_answer_round = saved.last_answer.as_ref().and_then(|_| {
+    saved.last_answer.as_ref().and_then(|_| {
         turns
             .values()
             .rev()
@@ -443,138 +503,303 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
                     && final_round(round, response)
             })
             .map(RoundResource::id)
-    });
+    })
+}
+
+struct Passage {
+    text: String,
+    lines: Vec<usize>,
+}
+
+impl Passage {
+    fn new(text: String, line: usize) -> Self {
+        Self {
+            text,
+            lines: vec![line],
+        }
+    }
+}
+
+#[derive(Default)]
+struct RoundText {
+    user: Option<Passage>,
+    agent: Vec<Passage>,
+    answers: Vec<Passage>,
+    thinking: Option<Passage>,
+    answer_source: Option<&'static str>,
+}
+
+struct RoundEvidence<'a> {
+    request: Option<&'a Value>,
+    response: Option<&'a Value>,
+    end: Option<&'a Observation>,
+    fidelity_notes: Vec<FidelityNote>,
+    response_redacted: bool,
+}
+
+impl<'a> RoundEvidence<'a> {
+    fn read(round: RoundResource<'a>, payloads: &'a Payloads) -> Self {
+        let start = request_records(round, "request_start").last();
+        let end = request_records(round, "request_end").last();
+        let request = start.and_then(|record| payloads.requests.get(&record.line));
+        let response = end.and_then(|record| payloads.responses.get(&record.line));
+        let mut fidelity_notes = Vec::new();
+        for (item, record) in [("Request payload", start), ("Response payload", end)] {
+            let reason = record.map_or(Some(Unavailable::Missing), |record| {
+                payloads.unavailable.get(&record.line).copied()
+            });
+            if let Some(reason) = reason {
+                fidelity_notes.push(FidelityNote::new(item, reason));
+            }
+        }
+        Self {
+            request,
+            response,
+            end,
+            fidelity_notes,
+            response_redacted: end.and_then(|end| payloads.unavailable.get(&end.line))
+                == Some(&Unavailable::Redacted),
+        }
+    }
+}
+
+fn turn_start(round: RoundResource<'_>) -> Option<&Observation> {
+    round
+        .parent_turn()?
+        .records()
+        .iter()
+        .find(|record| record.event == "turn_start")
+}
+
+fn round_text(
+    session: &Session,
+    round: RoundResource<'_>,
+    index: usize,
+    last: bool,
+    saved_answer_round: Option<&str>,
+    saved: &SavedSession,
+    evidence: &mut RoundEvidence<'_>,
+) -> RoundText {
+    let Content::Model(model) = round.model().content() else {
+        unreachable!("round model")
+    };
+    let mut result = RoundText::default();
+    if index == 0 {
+        result.user = turn_start(round)
+            .and_then(|record| {
+                let question = gev::user_question(session.raw_record_value(record.line)?)?;
+                Some(Passage::new(question.to_owned(), record.line))
+            })
+            .or_else(|| {
+                model
+                    .inputs
+                    .iter()
+                    .rev()
+                    .filter(|message| message.role == Role::User)
+                    .find_map(|message| {
+                        Some(Passage::new(
+                            text_content(&message.body)?,
+                            message.body.line,
+                        ))
+                    })
+            });
+    }
+    let executions: Vec<_> = round.executions().collect();
+    for message in model.outputs {
+        if let Some(text) = text_content(&message.body) {
+            match message.role {
+                Role::Commentary => result.agent.push(Passage::new(text, message.body.line)),
+                Role::Assistant
+                    if executions
+                        .iter()
+                        .any(|call| retrieval_query(*call) == Some(text.as_str())) => {}
+                Role::Assistant if !executions.is_empty() => {
+                    result.agent.push(Passage::new(text, message.body.line));
+                }
+                Role::Assistant | Role::FinalAnswer => {
+                    result.answers.push(Passage::new(text, message.body.line))
+                }
+                _ => {}
+            }
+        }
+    }
+    if result.answers.is_empty() && last && final_round(round, evidence.response) {
+        if evidence.response.is_some() {
+            evidence.fidelity_notes.push(FidelityNote::new(
+                "Final answer from response",
+                Unavailable::NoContent,
+            ));
+        }
+        if saved_answer_round == Some(round.id()) && !evidence.response_redacted {
+            if let Some(answer) = &saved.last_answer {
+                result.answers.push(Passage {
+                    text: answer.clone(),
+                    lines: Vec::new(),
+                });
+                result.answer_source = Some("state.json:last_answer");
+            }
+        }
+    }
+    let (parts, lines): (Vec<_>, Vec<_>) = model
+        .reasoning
+        .iter()
+        .filter_map(|value| Some((text_content(value)?, value.line)))
+        .unzip();
+    let text = parts.join("\n\n");
+    result.thinking = if text.is_empty() {
+        // Classic responses record reasoning alongside the answer.
+        evidence.response.and_then(|response| {
+            let text = response["reasoning"]
+                .as_str()
+                .filter(|text| !text.is_empty())?;
+            Some(Passage::new(text.to_owned(), evidence.end?.line))
+        })
+    } else {
+        Some(Passage { text, lines })
+    };
+    result
+}
+
+fn render_markdown(
+    session: &Session,
+    saved: &SavedSession,
+    payloads: &Payloads,
+    slice: &Slice,
+    bundled: bool,
+) -> io::Result<Markdown> {
+    let access = session.access();
+    let mut export = Export {
+        bundled,
+        ..Export::default()
+    };
+    let mut body = String::new();
+    let mut usage = Usage::default();
+    let mut peak = None;
+    let mut previous_system = None;
+    let start_row = session
+        .records
+        .iter()
+        .find(|record| record.event == "session_start")
+        .and_then(|record| session.raw_record_value(record.line));
+    let end_row = session
+        .records
+        .iter()
+        .rev()
+        .find(|record| record.event == "session_end")
+        .and_then(|record| session.raw_record_value(record.line));
+    let (turn_count, turns) = group_rounds(session);
+    slice.validate(&turns, turn_count)?;
+    let saved_answer_round = saved_answer_round(&turns, saved, payloads);
+    let errors = if slice.is_active() && slice.whole_round() {
+        Errors::read(session, &turns)
+    } else {
+        Errors::default()
+    };
+    let mut exported_turns = 0;
 
     for (turn, rounds) in &turns {
         let mut stats = TurnStats::default();
         let mut turn_usage = Usage::default();
         let parent = rounds[0].parent_turn();
-        let turn_start = parent
-            .and_then(|turn| {
-                turn.records()
-                    .iter()
-                    .find(|record| record.event == "turn_start")
-            })
-            .and_then(|record| session.raw_record_value(record.line));
-        let mut context_window = turn_start
+        let mut context_window = turn_start(rounds[0])
+            .and_then(|record| session.raw_record_value(record.line))
             .and_then(window)
             .or_else(|| start_row.and_then(window));
+        let mut emitted_turn = false;
         for (index, &round) in rounds.iter().enumerate() {
             let number = index + 1;
+            let round_usage = round.usage_value().map(Usage::recorded).unwrap_or_default();
+            context_window = round_window(round).or(context_window);
+            if !slice.includes(*turn, number) {
+                stats.line(&round_usage, context_window, index == 0, None);
+                continue;
+            }
+            let mut evidence = RoundEvidence::read(round, payloads);
+            let executions: Vec<_> = round.executions().collect();
+            let calls = if slice.tools() {
+                round_calls(session, evidence.end, evidence.response, executions.clone())
+            } else {
+                Vec::new()
+            };
+            let round_errors = errors.get(*turn, number);
+            if slice.only == Some(Only::Failures)
+                && round_errors.is_empty()
+                && !calls.iter().any(CallEvidence::failed)
+            {
+                stats.line(&round_usage, context_window, index == 0, None);
+                continue;
+            }
+            emitted_turn = true;
             let address = format!("t{turn}-r{number}");
             writeln!(body, "## Turn {turn} · Round {number}\n").unwrap();
-            let Content::Model(model) = round.model().content() else {
-                unreachable!("round model")
+            let text = if slice.narration() {
+                round_text(
+                    session,
+                    round,
+                    index,
+                    number == rounds.len(),
+                    saved_answer_round,
+                    saved,
+                    &mut evidence,
+                )
+            } else {
+                RoundText::default()
             };
-            let request_start = request_records(round, "request_start").last();
-            let response_end = request_records(round, "request_end").last();
-            let request = request_start.and_then(|record| payloads.requests.get(&record.line));
-            let response = response_end.and_then(|record| payloads.responses.get(&record.line));
-            let mut fidelity_notes = Vec::new();
-            for (item, record) in [
-                ("Request payload", request_start),
-                ("Response payload", response_end),
-            ] {
-                let reason = record.map_or(Some(Unavailable::Missing), |record| {
-                    payloads.unavailable.get(&record.line).copied()
-                });
-                if let Some(reason) = reason {
-                    fidelity_notes.push(FidelityNote::new(item, reason));
-                }
+            if let Some(user) = text.user {
+                writeln!(body, "\u{f007} **User:** {}\n", user.text).unwrap();
             }
-            if index == 0 {
-                let user = turn_start
-                    .and_then(gev::user_question)
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        model
-                            .inputs
-                            .iter()
-                            .rev()
-                            .filter(|message| message.role == Role::User)
-                            .find_map(|message| text_content(&message.body))
-                    });
-                if let Some(user) = user {
-                    writeln!(body, "\u{f007} **User:** {user}\n").unwrap();
-                }
-            }
-            let system = request
+            let system = evidence
+                .request
+                .filter(|_| bundled)
                 .filter(|request| request["messages"].is_array())
                 .map(|request| export.system(Some(request)));
             if let Some(path) = &system {
-                if previous_system
-                    .as_ref()
-                    .is_some_and(|previous| previous != path)
+                if slice.whole_round()
+                    && previous_system
+                        .as_ref()
+                        .is_some_and(|previous| previous != path)
                 {
                     writeln!(body, "{}\n", link(path)).unwrap();
                 }
                 previous_system = system.clone();
             }
-            let executions: Vec<_> = round.executions().collect();
-            let mut answers = Vec::new();
-            for message in model.outputs {
-                if let Some(text) = text_content(&message.body) {
-                    match message.role {
-                        Role::Commentary => writeln!(body, "\u{f4be} **Agent:** {text}\n").unwrap(),
-                        Role::Assistant
-                            if executions
-                                .iter()
-                                .any(|call| retrieval_query(*call) == Some(text.as_str())) => {}
-                        Role::Assistant if !executions.is_empty() => {
-                            writeln!(body, "\u{f4be} **Agent:** {text}\n").unwrap()
-                        }
-                        Role::Assistant | Role::FinalAnswer => answers.push(text),
-                        _ => {}
-                    }
-                }
+            for passage in text.agent {
+                writeln!(body, "\u{f4be} **Agent:** {}\n", passage.text).unwrap();
             }
-            let mut answer_source = None;
-            if answers.is_empty() && index + 1 == rounds.len() && final_round(round, response) {
-                if response.is_some() {
-                    fidelity_notes.push(FidelityNote::new(
-                        "Final answer from response",
-                        Unavailable::NoContent,
-                    ));
+            if slice.whole_round() {
+                for note in &evidence.fidelity_notes {
+                    note.write(&mut body, "");
                 }
-                let redacted = response_end
-                    .and_then(|record| payloads.unavailable.get(&record.line))
-                    == Some(&Unavailable::Redacted);
-                if saved_answer_round == Some(round.id()) && !redacted {
-                    if let Some(answer) = &saved.last_answer {
-                        answers.push(answer.clone());
-                        answer_source = Some("state.json:last_answer");
-                    }
+                for error in round_errors {
+                    error.write(&mut body);
                 }
-            }
-            for note in &fidelity_notes {
-                note.write(&mut body, "");
             }
             export.rounds.push(RoundIndex {
                 address: address.clone(),
                 source_ids: source_ids(session, round.model().records()),
                 system,
-                fidelity_notes,
-                answer_source,
+                fidelity_notes: if slice.whole_round() {
+                    evidence.fidelity_notes
+                } else {
+                    Vec::new()
+                },
+                answer_source: text.answer_source,
             });
-            let mut thinking = model
-                .reasoning
-                .iter()
-                .filter_map(text_content)
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            if thinking.is_empty() {
-                // Classic gev responses carried reasoning in the same payload
-                // as the answer, before it was projected as its own occurrence.
-                if let Some(text) = response.and_then(|response| response["reasoning"].as_str()) {
-                    thinking.push_str(text);
+            if let Some(thinking) = text.thinking {
+                if bundled {
+                    let path = format!("narration/{address}-thinking.md");
+                    writeln!(body, "**Thinking:** {}\n", link(&path)).unwrap();
+                    export.spill(path, "thinking", thinking.text.into_bytes(), None, None);
+                } else {
+                    let section = format!("{address}-thinking");
+                    writeln!(
+                        body,
+                        "**Thinking:** [{section}](#{section})\n\n#### {section}\n\n{}\n",
+                        thinking.text
+                    )
+                    .unwrap();
                 }
             }
-            if !thinking.is_empty() {
-                let path = format!("narration/{address}-thinking.md");
-                writeln!(body, "**Thinking:** {}\n", link(&path)).unwrap();
-                export.spill(path, "thinking", thinking.into_bytes(), None, None);
-            }
-
             let command_ends = executions.iter().flat_map(|call| call.commands()).chain(
                 round
                     .standalone_activities()
@@ -591,14 +816,11 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
                 .max();
             let start = request_records(round, "request_start").find_map(timestamp);
             let round_elapsed = start.zip(end).and_then(|(start, end)| elapsed(start, end));
-            let calls = round_calls(session, response_end, response, executions);
             export.tools(&mut body, session, saved, payloads, Some(&address), calls);
-            for answer in answers {
-                writeln!(body, "{answer}\n").unwrap();
+            for answer in text.answers {
+                writeln!(body, "{}\n", answer.text).unwrap();
             }
 
-            let round_usage = round.usage_value().map(Usage::recorded).unwrap_or_default();
-            context_window = round_window(round).or(context_window);
             if let Some(input) = round_usage.input {
                 if peak.is_none_or(|(previous, known_window): (u64, Option<u64>)| {
                     input > previous || (input == previous && known_window.is_none())
@@ -607,14 +829,18 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
                 }
             }
             turn_usage.add(&round_usage);
-            writeln!(
-                body,
-                "{}\n",
-                stats.line(&round_usage, context_window, index == 0, round_elapsed)
-            )
-            .unwrap();
+            if slice.whole_round() {
+                writeln!(
+                    body,
+                    "{}\n",
+                    stats.line(&round_usage, context_window, index == 0, round_elapsed)
+                )
+                .unwrap();
+            }
         }
+        exported_turns += usize::from(emitted_turn);
         if let Some(turn_end) = parent
+            .filter(|_| !slice.is_active())
             .and_then(|turn| {
                 turn.records()
                     .iter()
@@ -632,7 +858,7 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
         .executions()
         .filter(|call| call.round_id().is_none())
         .collect();
-    if !unassociated.is_empty() {
+    if slice.tools() && slice.unassociated() && !unassociated.is_empty() {
         body.push_str("## Unassociated tool calls\n\n");
         export.tools(
             &mut body,
@@ -646,11 +872,13 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
                 .collect(),
         );
     }
-    saved.write_context(&mut export, &mut body);
-    if export.systems.is_empty() {
+    if bundled && !slice.is_active() {
+        saved.write_context(&mut export, &mut body);
+    }
+    if bundled && export.systems.is_empty() {
         export.system(None);
     }
-    if let Some(row) = end_row {
+    if let Some(row) = end_row.filter(|_| !slice.is_active()) {
         usage.prefer(Usage::recorded(&row["usage"]));
     }
     let resolved_title = session.resolved_title();
@@ -695,35 +923,63 @@ fn render_verified(session: &Session, saved: &SavedSession, payloads: &Payloads)
             .unwrap_or("?")
     };
     let mut transcript = format!(
-        "# {}\n\ngev · Session {} · Started {started} CST · Duration {duration}\n\n{} | {} · {} · {} · {}",
-        title.unwrap_or("Session").lines().collect::<Vec<_>>().join(" "),
-        id.map_or("?".into(), inline_code), request_field("provider"), request_field("model"),
-        plural(turn_count + usize::from(turns.contains_key(&(turn_count + 1))), "turn"), plural(export.rounds.len(), "round"), plural(export.calls.len(), "tool call"),
+        "# {}",
+        title
+            .unwrap_or("Session")
+            .lines()
+            .collect::<Vec<_>>()
+            .join(" ")
     );
+    if slice.whole_round() {
+        let turns = if slice.is_active() {
+            exported_turns
+        } else {
+            turn_count + usize::from(turns.contains_key(&(turn_count + 1)))
+        };
+        write!(
+            transcript,
+            "\n\ngev · Session {} · Started {started} CST · Duration {duration}\n\n{} | {} · {} · {} · {}",
+            id.map_or("?".into(), inline_code), request_field("provider"), request_field("model"),
+            plural(turns, "turn"), plural(export.rounds.len(), "round"), plural(export.calls.len(), "tool call"),
+        ).unwrap();
+    }
     let usage_line = usage.summary();
-    if !usage_line.is_empty() {
+    if slice.whole_round() && !usage_line.is_empty() {
         write!(transcript, "\\\n{usage_line}").unwrap();
     }
-    if let Some((input, window)) = peak {
+    if let Some((input, window)) = peak.filter(|_| slice.whole_round()) {
         write!(transcript, "\\\n{}", context_summary(input, window)).unwrap();
     }
-    transcript.push_str("\n\n[system](system.md) · [manifest](manifest.json)\n");
+    if bundled {
+        transcript.push_str("\n\n[system](system.md) · [manifest](manifest.json)\n");
+    } else {
+        transcript.push('\n');
+    }
     if !body.is_empty() {
         transcript.push('\n');
         transcript.push_str(body.trim_end_matches('\n'));
         transcript.push('\n');
     }
-    let manifest = json!({
+    if !bundled {
+        return Ok(Markdown {
+            transcript,
+            evidence: Bundle::default(),
+            manifest: Vec::new(),
+        });
+    }
+    let mut manifest = json!({
         "schema": "transcript-bundle/0", "harness": "gev", "session": id, "title": title,
         "inline_limits": { "command_chars": COMMAND_CHARS, "command_lines": 1, "result_chars": RESULT_CHARS, "result_lines": RESULT_LINES },
         "items": export.items, "rounds": export.rounds, "calls": export.calls,
     });
+    if slice.is_active() {
+        manifest["selection"] = slice.manifest();
+    }
     let mut manifest = serde_json::to_vec_pretty(&manifest).expect("JSON manifest");
     manifest.push(b'\n');
-    export
-        .bundle
-        .files
-        .push(("transcript.md".into(), transcript.into_bytes()));
-    export.bundle.files.push(("manifest.json".into(), manifest));
-    export.bundle
+    Ok(Markdown {
+        transcript,
+        evidence: export.bundle,
+        manifest,
+    })
 }

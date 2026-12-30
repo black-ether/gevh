@@ -12,11 +12,34 @@ use crossterm::execute;
 use ratatui::Terminal;
 
 use gevh::ipc::AppIpc;
-use gevh::session::discovery;
+use gevh::session::{bundle, discovery};
 use gevh::{
     application_data_paths, draw, preference_candidates, save_preferences, seed_workspace_guarded,
     start_metrics, App, Mode, PreferenceKind, SettingsPage,
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TranscriptFormat {
+    Markdown,
+    Ndjson,
+}
+
+#[derive(Default)]
+struct TranscriptOptions {
+    select: Option<String>,
+    only: Option<bundle::Only>,
+    format: Option<TranscriptFormat>,
+    max_bytes: Option<usize>,
+}
+
+impl TranscriptOptions {
+    fn is_active(&self) -> bool {
+        self.select.is_some()
+            || self.only.is_some()
+            || self.format.is_some()
+            || self.max_bytes.is_some()
+    }
+}
 
 #[derive(Default)]
 struct Options {
@@ -32,6 +55,7 @@ struct Options {
     bundle: bool,
     output: Option<PathBuf>,
     headless: bool,
+    transcript: TranscriptOptions,
 }
 
 impl Options {
@@ -47,6 +71,37 @@ impl Options {
                 Some("--watch-codex") => options.watch_codex = true,
                 Some("--export-transcript") => options.export_transcript = true,
                 Some("--bundle") => options.bundle = true,
+                Some("--select") if options.transcript.select.is_none() => {
+                    options.transcript.select = Some(
+                        args.next()
+                            .and_then(|arg| arg.into_string().ok())
+                            .ok_or("expected --select LIST")?,
+                    );
+                }
+                Some("--only") if options.transcript.only.is_none() => {
+                    options.transcript.only =
+                        Some(match args.next().as_deref().and_then(|arg| arg.to_str()) {
+                            Some("narration") => bundle::Only::Narration,
+                            Some("tools") => bundle::Only::Tools,
+                            Some("failures") => bundle::Only::Failures,
+                            _ => return Err("expected --only narration|tools|failures"),
+                        });
+                }
+                Some("--format") if options.transcript.format.is_none() => {
+                    options.transcript.format =
+                        Some(match args.next().as_deref().and_then(|arg| arg.to_str()) {
+                            Some("markdown") => TranscriptFormat::Markdown,
+                            Some("ndjson") => TranscriptFormat::Ndjson,
+                            _ => return Err("expected --format markdown|ndjson"),
+                        });
+                }
+                Some("--max-bytes") if options.transcript.max_bytes.is_none() => {
+                    options.transcript.max_bytes = Some(
+                        args.next()
+                            .and_then(|value| value.to_str()?.parse().ok())
+                            .ok_or("expected --max-bytes followed by a nonnegative integer")?,
+                    );
+                }
                 Some("--list") => options.list_sessions = true,
                 Some("--sessions-root") if options.sessions_root.is_none() => {
                     options.sessions_root =
@@ -100,6 +155,7 @@ impl Options {
                 || options.export_transcript
                 || options.bundle
                 || options.output.is_some()
+                || options.transcript.is_active()
             {
                 return Err("unexpected option for --session gev --list");
             }
@@ -115,6 +171,16 @@ impl Options {
             && matches!(&options.source, Some((adapter, _)) if adapter == "gev");
         if options.sessions_root.is_some() && !gev_export {
             return Err("--sessions-root requires Gev session listing or transcript export");
+        }
+        if options.transcript.is_active() && !gev_export {
+            return Err(
+                "--select, --only, --format, and --max-bytes require Gev transcript export",
+            );
+        }
+        if options.bundle
+            && (options.transcript.format.is_some() || options.transcript.max_bytes.is_some())
+        {
+            return Err("--format and --max-bytes require single-file transcript export");
         }
         if options.headless {
             if options.watch_codex {
@@ -293,6 +359,68 @@ fn attach_help_dispatches_before_tui_setup() {
     assert_eq!(terminal_cli_exit(&[]), None);
 }
 
+fn cap_transcript(
+    mut content: String,
+    limit: Option<usize>,
+    format: TranscriptFormat,
+) -> Result<String, &'static str> {
+    let Some(limit) = limit.filter(|&limit| content.len() > limit) else {
+        return Ok(content);
+    };
+    let marker = match format {
+        TranscriptFormat::Markdown => "[Transcript truncated]\n",
+        TranscriptFormat::Ndjson => "{\"type\":\"truncated\"}\n",
+    };
+    let space = limit
+        .checked_sub(marker.len())
+        .ok_or("--max-bytes is too small for the truncation marker")?;
+    let mut end = content.floor_char_boundary(space);
+    match format {
+        TranscriptFormat::Ndjson => end = content[..end].rfind('\n').map_or(0, |index| index + 1),
+        TranscriptFormat::Markdown if end > 0 && !content[..end].ends_with('\n') => {
+            end = content.floor_char_boundary(space - 1);
+        }
+        TranscriptFormat::Markdown => {}
+    }
+    content.truncate(end);
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(marker);
+    Ok(content)
+}
+
+fn export_gev_transcript(
+    path: &std::path::Path,
+    options: &Options,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let view = &options.transcript;
+    let slice = bundle::Slice::parse(view.select.as_deref(), view.only)?;
+    if let (true, Some(destination)) = (options.bundle, &options.output) {
+        let saved = bundle::read_bundle(path, &slice)?.write_new(destination)?;
+        println!("wrote {}", saved.display());
+        return Ok(());
+    }
+    let format = view.format.unwrap_or(TranscriptFormat::Markdown);
+    let content = match format {
+        TranscriptFormat::Ndjson => bundle::read_ndjson(path, &slice)?,
+        TranscriptFormat::Markdown if slice.is_active() => bundle::read_markdown(path, &slice)?,
+        TranscriptFormat::Markdown => gevh::session::import("gev", path)?.markdown().transcript(),
+    };
+    let content = cap_transcript(content, view.max_bytes, format)?;
+    if let Some(destination) = options
+        .output
+        .as_deref()
+        .filter(|path| *path != std::path::Path::new("-"))
+    {
+        let saved = gevh::export::write_new_markdown_path(destination, &content)?;
+        println!("wrote {} ({} bytes)", saved.display(), content.len());
+    } else {
+        io::stdout().lock().write_all(content.as_bytes())?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if let Some(code) = terminal_cli_exit(&args) {
@@ -316,6 +444,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              gevh --session gev --list [--sessions-root DIR] [--limit N]\n\
              Listing and prefix lookup use --sessions-root DIR, GEV_AI_LOG_DIR, or ~/.gev/sessions.\n\
              gevh --session gev <events.jsonl> --export-transcript --bundle --output <dir>\n\
+             Gev exports accept --select LIST (t1,t2-r1,t3-r1..r4) and --only narration|tools|failures.\n\
+             Gev single-file exports accept --format markdown|ndjson and --max-bytes N.\n\
+             With these Gev options, single-file output defaults to stdout (also --output -).\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
              Then use the keys shown on screen (Ctrl+C to quit).\n\n\
@@ -354,10 +485,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        if let (true, Some(destination)) = (options.bundle, &options.output) {
-            let saved = gevh::session::bundle::read(path)?.write_new(destination)?;
-            println!("wrote {}", saved.display());
-            return Ok(());
+        if options.bundle || options.transcript.is_active() {
+            return export_gev_transcript(path, &options);
         }
         let session = gevh::session::import(adapter, path)?;
         let destination = match &options.output {
