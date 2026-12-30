@@ -23,7 +23,7 @@ First thought.
 Second thought.  
 
 
-**Tools:** `echo short` · call1 exit 0 / 0.070s · call2 exit 0 / 0.080s
+`echo short` · call1 exit 0 / 0.070s · call2 exit 0 / 0.080s
 
 [b0](tools/t1-r1-call2-call.md) · [b1](tools/t1-r1-call2-result.md)
 
@@ -41,7 +41,7 @@ three
 
  **Agent:** Now checking the long command.
 
-**Tools:** `printf 'abcdefghijklmnopqrstu…NOPQRSTUVWXYZ 0123456789 end'` · call1 exit 5 / 6.117s
+`printf 'abcdefghijklmnopqrstu…NOPQRSTUVWXYZ 0123456789 end'` · call1 exit 5 / 6.117s
 
 [a0](tools/t1-r2-call1-call.md) · [a1](tools/t1-r2-call1-result.md)
 

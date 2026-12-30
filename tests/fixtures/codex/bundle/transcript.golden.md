@@ -18,7 +18,7 @@ Thinking unavailable (encrypted).
 
 Visible fixture thought.
 
-**Tools:** `echo inline` · call1
+`echo inline` · call1
 
 t1-r1-call1-result
 
@@ -42,7 +42,7 @@ Fixture final answer.
 
  **User:** Second request.
 
-**Tools:** `printf 'abcdefghijklmnopqrstu…NOPQRSTUVWXYZ 0123456789 end'` · call1
+`printf 'abcdefghijklmnopqrstu…NOPQRSTUVWXYZ 0123456789 end'` · call1
 
 [a0](tools/t2-r1-call1-call.md) · [a1](tools/t2-r1-call1-result.md)
 

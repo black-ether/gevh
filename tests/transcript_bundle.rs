@@ -539,7 +539,7 @@ fn only_modes_project_narration_and_tools_or_keep_whole_failed_rounds() {
         assert!(narration.contains(text), "{text}");
     }
     assert!(!narration.contains("**Thinking:**"));
-    for text in ["**Tools:**", "echo short", "↓", "Continue."] {
+    for text in ["Tools:", "echo short", "↓", "Continue."] {
         assert!(!narration.contains(text), "{text}");
     }
     let single =
@@ -550,13 +550,14 @@ fn only_modes_project_narration_and_tools_or_keep_whole_failed_rounds() {
     let tools =
         stdout(export_cli(BUNDLE_FIXTURE).args(["--select", "t1-r1..r2", "--only", "tools"]));
     for text in [
-        "**Tools:**",
+        "`echo short` · call1",
         "echo short",
         "t1-r2-call1-result",
         "A\nB\nC\nD\n",
     ] {
         assert!(tools.contains(text), "{text}");
     }
+    assert!(!tools.contains("Tools:"));
     for text in [
         "**Agent:**",
         "**User:**",
@@ -1088,7 +1089,8 @@ fn codex_bundle_wait_title_unknown_metrics_and_markdown_spills() {
     let title = format!("{}\u{2026}", "A".repeat(79));
     assert!(transcript.starts_with(&format!("# {title}\n\n")));
     assert!(!transcript.lines().next().unwrap().contains("second line"));
-    assert_eq!(transcript.matches("**Tools:** `wait` · call1").count(), 2);
+    assert_eq!(transcript.matches("`wait` · call1").count(), 2);
+    assert!(!transcript.contains("Tools:"));
     assert!(!transcript.contains("\"cell_id\""));
     assert!(!transcript.contains("exit ?"));
     assert!(!transcript.contains("\\\n"));
@@ -1556,10 +1558,11 @@ fn codex_slicing_only_ndjson_and_byte_caps_match_gev_behavior() {
     assert!(narration.contains("**User:** Inspect the fixture."));
     assert!(narration.contains("**Agent:** Checking the fixture."));
     assert!(narration.contains("**Thinking:** [t1-r1-thinking]"));
-    assert!(!narration.contains("**Tools:**"));
+    assert!(!narration.contains("Tools:"));
 
     let tools = stdout(codex_command(fixture).args(["--select", "t1-r1..r2", "--only", "tools"]));
-    assert!(tools.contains("**Tools:**"));
+    assert!(tools.contains("`echo inline` · call1"));
+    assert!(!tools.contains("Tools:"));
     assert!(tools.contains("inline result"));
     assert!(!tools.contains("Fixture final answer."));
     assert!(!tools.contains("**User:**"));

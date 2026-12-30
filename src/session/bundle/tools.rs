@@ -369,7 +369,7 @@ impl Export {
                 fidelity_notes,
             });
         }
-        writeln!(body, "**Tools:** {}", summary.join(" · ")).unwrap();
+        writeln!(body, "{}", summary.join(" · ")).unwrap();
         if !links.is_empty() {
             writeln!(body, "\n{}", links.join(" · ")).unwrap();
         }
