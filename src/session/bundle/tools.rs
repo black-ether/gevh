@@ -1,7 +1,7 @@
 use super::super::semantic::{Command, Content, Status};
 use super::{
-    codex, gev, inline_code, line_count, link, seconds, source_ids, write_fenced, Export,
-    FidelityNote, Observation, Payloads, SavedSession, Session, SourceIds, Unavailable,
+    codex, gev, inline_code, line_count, link_with_label, seconds, source_ids, write_fenced,
+    Export, FidelityNote, Observation, Payloads, SavedSession, Session, SourceIds, Unavailable,
     COMMAND_CHARS, RESULT_CHARS, RESULT_LINES,
 };
 use crate::session::{id, ExecutionResource};
@@ -270,6 +270,7 @@ impl Export {
         for (index, evidence) in calls.into_iter().enumerate() {
             let number = index + 1;
             let address = format!("{}-call{number}", round.unwrap_or("unassociated"));
+            let letter = call_letter(index);
             let CallDetails {
                 call,
                 label,
@@ -303,7 +304,7 @@ impl Export {
                         None
                     } else {
                         let path = format!("tools/{address}-call.md");
-                        links.push(link(&path));
+                        links.push(link_with_label(&path, &format!("{letter}0")));
                         self.spill(
                             path.clone(),
                             "call",
@@ -347,7 +348,7 @@ impl Export {
                     return None;
                 }
                 let path = format!("tools/{address}-result.md");
-                links.push(link(&path));
+                links.push(link_with_label(&path, &format!("{letter}1")));
                 self.spill(path.clone(), "result", bytes, exit_code, duration_ms);
                 Some(path)
             });
@@ -508,6 +509,17 @@ fn call_text(execution: ExecutionResource<'_>) -> Option<String> {
     retrieval_query(execution).map(str::to_owned)
 }
 
+fn call_letter(index: usize) -> String {
+    let mut number = index + 1;
+    let mut letters = Vec::new();
+    while number > 0 {
+        let remainder = (number - 1) % 26;
+        letters.push((b'a' + remainder as u8) as char);
+        number = (number - 1) / 26;
+    }
+    letters.into_iter().rev().collect()
+}
+
 fn command_fits(text: &str) -> bool {
     !text.is_empty() && !text.contains(['\r', '\n', '\0']) && text.chars().count() <= COMMAND_CHARS
 }
@@ -552,5 +564,16 @@ mod tests {
         assert!(inline_result("é".repeat(601).as_bytes()).is_none());
         assert!(inline_result(b"1\r\n2\r\n3\r\n").is_some());
         assert!(inline_result(b"1\r2\r3\r4\r").is_none());
+    }
+
+    #[test]
+    fn call_letters_extend_spreadsheet_style_past_z() {
+        assert_eq!(call_letter(0), "a");
+        assert_eq!(call_letter(1), "b");
+        assert_eq!(call_letter(25), "z");
+        assert_eq!(call_letter(26), "aa");
+        assert_eq!(call_letter(27), "ab");
+        assert_eq!(call_letter(51), "az");
+        assert_eq!(call_letter(52), "ba");
     }
 }

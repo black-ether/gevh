@@ -406,7 +406,11 @@ fn system_document(messages: Option<Vec<(&Value, &Value)>>, tools: Option<&Value
 fn link(path: &str) -> String {
     let label = path.rsplit('/').next().unwrap_or(path);
     let (address, _) = label.rsplit_once('.').unwrap_or((label, ""));
-    let address = address
+    link_with_label(path, address)
+}
+
+fn link_with_label(path: &str, label: &str) -> String {
+    let label = label
         .replace('\\', "\\\\")
         .replace('[', "\\[")
         .replace(']', "\\]");
@@ -418,7 +422,7 @@ fn link(path: &str) -> String {
             write!(destination, "%{byte:02X}").unwrap();
         }
     }
-    format!("[{address}]({destination})")
+    format!("[{label}]({destination})")
 }
 
 fn timestamp(record: &Observation) -> Option<OffsetDateTime> {

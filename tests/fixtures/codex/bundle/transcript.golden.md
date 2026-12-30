@@ -44,6 +44,6 @@ Fixture final answer.
 
 **Tools:** `printf 'abcdefghijklmnopqrstu…NOPQRSTUVWXYZ 0123456789 end'` · call1
 
-[t2-r1-call1-call](tools/t2-r1-call1-call.md) · [t2-r1-call1-result](tools/t2-r1-call1-result.md)
+[a0](tools/t2-r1-call1-call.md) · [a1](tools/t2-r1-call1-result.md)
 
 ↓1.2k ↑60 · 0.110s

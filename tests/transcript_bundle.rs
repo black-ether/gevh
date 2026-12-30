@@ -1092,8 +1092,8 @@ fn codex_bundle_wait_title_unknown_metrics_and_markdown_spills() {
     assert!(!transcript.contains("\"cell_id\""));
     assert!(!transcript.contains("exit ?"));
     assert!(!transcript.contains("\\\n"));
-    assert!(transcript.contains("[t2-r1-call1-call](tools/t2-r1-call1-call.md)"));
-    assert!(transcript.contains("[t2-r1-call1-result](tools/t2-r1-call1-result.md)"));
+    assert!(transcript.contains("[a0](tools/t2-r1-call1-call.md)"));
+    assert!(transcript.contains("[a1](tools/t2-r1-call1-result.md)"));
     assert_eq!(
         fs::read(output.join("tools/t2-r1-call1-call.md")).unwrap(),
         long_arguments.as_bytes()
@@ -1354,6 +1354,194 @@ fn bundled_codex_thinking_inlines_at_600_chars_and_spills_longer() {
         let recording = write_codex_rollout(&temp, "rollout-thinking.jsonl", &rows);
         assert_thinking_rendering(&recording, &thinking, spills);
     }
+}
+
+fn assert_spreadsheet_tool_link_labels(recording: &Path) {
+    let temp = TestDir::new();
+    let output = bundle::read(recording)
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    let transcript = fs::read_to_string(output.join("transcript.md")).unwrap();
+    let manifest = json_file(&output.join("manifest.json"));
+    for (number, letter) in [(1, "a"), (26, "z"), (27, "aa")] {
+        let address = format!("t1-r1-call{number}");
+        for (suffix, kind) in [("0", "call"), ("1", "result")] {
+            let file = format!("tools/{address}-{kind}.md");
+            let link = format!("[{letter}{suffix}]({file})");
+            assert!(transcript.contains(&link), "missing {link}\n{transcript}");
+            assert!(output.join(&file).is_file(), "{file}");
+        }
+    }
+    assert_eq!(manifest["calls"][26]["address"], "t1-r1-call27");
+    assert_eq!(
+        manifest["calls"][26]["call_path"],
+        "tools/t1-r1-call27-call.md"
+    );
+    assert_eq!(
+        manifest["calls"][26]["result_path"],
+        "tools/t1-r1-call27-result.md"
+    );
+    assert!(!transcript.contains("[t1-r1-call27-call]"));
+}
+
+fn write_gev_tool_calls(temp: &TestDir, total: usize) -> PathBuf {
+    let recording = temp.0.join("events.jsonl");
+    let payloads = temp.0.join("payloads");
+    if !payloads.exists() {
+        fs::create_dir(&payloads).unwrap();
+    }
+    let commands: Vec<String> = (0..total)
+        .map(|index| format!("echo call{} {}", index + 1, "x".repeat(70)))
+        .collect();
+    let tool_calls: Vec<Value> = commands
+        .iter()
+        .enumerate()
+        .map(|(index, command)| {
+            json!({
+                "provider_call_id": format!("provider-{index}"),
+                "ordinal": index,
+                "name": "shell",
+                "arguments": json!({"command": command}).to_string()
+            })
+        })
+        .collect();
+    let request = json!({
+        "messages": [
+            {"role": "system", "content": "System rules."},
+            {"role": "user", "content": "Run the calls."}
+        ],
+        "model": "fixture-model"
+    });
+    let response = json!({
+        "content": "Done.",
+        "reasoning": "",
+        "native": {
+            "finish_reason": "tool_calls",
+            "protocol": "openai_chat_completions_shell",
+            "tool_calls": tool_calls
+        }
+    });
+    fs::write(temp.0.join("payloads/request-1.json"), request.to_string()).unwrap();
+    fs::write(
+        temp.0.join("payloads/response-1.json"),
+        response.to_string(),
+    )
+    .unwrap();
+    let mut events = Vec::new();
+    let mut push = |mut row: Value| {
+        row["record_seq"] = json!(events.len() + 1);
+        events.push(row);
+    };
+    push(
+        json!({"kind":"session_start","ts":"2026-12-29T16:00:00.000Z","session_id":"tool-links-fixture","title":"Tool links fixture","provider":"Fixture","model":"fixture-model"}),
+    );
+    push(
+        json!({"kind":"turn_start","ts":"2026-12-29T16:00:00.010Z","session_id":"tool-links-fixture","turn_id":1,"question":"Run the calls."}),
+    );
+    push(
+        json!({"kind":"request_start","ts":"2026-12-29T16:00:00.020Z","session_id":"tool-links-fixture","turn_id":1,"request_id":1,"payload":"payloads/request-1.json"}),
+    );
+    push(
+        json!({"kind":"request_end","ts":"2026-12-29T16:00:00.030Z","session_id":"tool-links-fixture","turn_id":1,"request_id":1,"response":"payloads/response-1.json","finish_reason":"tool_calls"}),
+    );
+    for (index, command) in commands.iter().enumerate() {
+        let execution = index + 1;
+        push(
+            json!({"kind":"native_invocation","ts":"2026-12-29T16:00:00.040Z","session_id":"tool-links-fixture","turn_id":1,"request_id":1,"execution_id":execution,"invocation_id":execution,"provider_call_id":format!("provider-{index}"),"ordinal":index}),
+        );
+        push(
+            json!({"kind":"execution_start","ts":"2026-12-29T16:00:00.050Z","session_id":"tool-links-fixture","turn_id":1,"execution_id":execution,"invocation_id":execution,"origin_turn":1,"origin_request":1,"command":command}),
+        );
+        push(
+            json!({"kind":"execution_end","ts":"2026-12-29T16:00:00.060Z","session_id":"tool-links-fixture","turn_id":1,"execution_id":execution,"invocation_id":execution,"origin_turn":1,"origin_request":1,"exit_code":0,"duration_ms":10,"observation":"line one\nline two\nline three\nline four\n"}),
+        );
+    }
+    push(
+        json!({"kind":"turn_end","ts":"2026-12-29T16:00:00.070Z","session_id":"tool-links-fixture","turn_id":1}),
+    );
+    push(
+        json!({"kind":"session_end","ts":"2026-12-29T16:00:00.080Z","session_id":"tool-links-fixture"}),
+    );
+    fs::write(
+        &recording,
+        events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    recording
+}
+
+fn write_codex_tool_calls(temp: &TestDir, total: usize) -> PathBuf {
+    let command = format!("echo {}", "x".repeat(70));
+    let mut rows = vec![
+        json!({
+            "type": "session_meta", "timestamp": "2026-12-29T16:00:00.000Z",
+            "payload": {
+                "id": "tool-links-fixture", "session_id": "tool-links-fixture",
+                "timestamp": "2026-12-29T16:00:00.000Z", "cwd": "/fixture",
+                "model_provider": "fixture-provider",
+                "base_instructions": {"text": "Base tool rules."}
+            }
+        }),
+        json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.010Z","payload":{"type":"task_started","turn_id":"turn-1"}}),
+        json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.020Z",
+            "payload": {
+                "type": "message", "role": "user", "id": "user-1",
+                "content": [{"type": "input_text", "text": "Run the calls."}]
+            }
+        }),
+    ];
+    for index in 0..total {
+        let call_id = format!("call-{index}");
+        rows.push(json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.030Z",
+            "metadata": {
+                "history_sequence": index * 2 + 1,
+                "sampled_through_sequence": index * 2,
+                "response_id": "resp-1"
+            },
+            "payload": {
+                "type": "function_call", "call_id": call_id,
+                "name": "fixture_tool",
+                "arguments": json!({"command": command}).to_string()
+            }
+        }));
+        rows.push(json!({
+            "type": "response_item", "timestamp": "2026-12-29T16:00:00.040Z",
+            "metadata": {
+                "history_sequence": index * 2 + 2,
+                "sampled_through_sequence": index * 2 + 1,
+                "turn_id": "turn-1"
+            },
+            "payload": {
+                "type": "function_call_output", "call_id": call_id,
+                "output": "line one\nline two\nline three\nline four\n"
+            }
+        }));
+    }
+    let sequence = (total * 2 + 3) as u64;
+    rows.push(codex_assistant(sequence, sequence - 1, "resp-1", "Done."));
+    rows.push(codex_usage("resp-1", "turn-1"));
+    rows.push(json!({"type":"event_msg","timestamp":"2026-12-29T16:00:00.100Z","payload":{"type":"task_complete","turn_id":"turn-1","duration_ms":10}}));
+    write_codex_rollout(temp, "rollout-tool-links.jsonl", &rows)
+}
+
+#[test]
+fn bundled_gev_tool_links_use_spreadsheet_call_letters_past_z() {
+    let temp = TestDir::new();
+    let recording = write_gev_tool_calls(&temp, 27);
+    assert_spreadsheet_tool_link_labels(&recording);
+}
+
+#[test]
+fn bundled_codex_tool_links_use_spreadsheet_call_letters_past_z() {
+    let temp = TestDir::new();
+    let recording = write_codex_tool_calls(&temp, 27);
+    assert_spreadsheet_tool_link_labels(&recording);
 }
 
 #[test]

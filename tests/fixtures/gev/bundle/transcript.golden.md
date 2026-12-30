@@ -25,7 +25,7 @@ Second thought.
 
 **Tools:** `echo short` · call1 exit 0 / 0.070s · call2 exit 0 / 0.080s
 
-[t1-r1-call2-call](tools/t1-r1-call2-call.md) · [t1-r1-call2-result](tools/t1-r1-call2-result.md)
+[b0](tools/t1-r1-call2-call.md) · [b1](tools/t1-r1-call2-result.md)
 
 t1-r1-call1-result
 
@@ -43,7 +43,7 @@ three
 
 **Tools:** `printf 'abcdefghijklmnopqrstu…NOPQRSTUVWXYZ 0123456789 end'` · call1 exit 5 / 6.117s
 
-[t1-r2-call1-call](tools/t1-r2-call1-call.md) · [t1-r2-call1-result](tools/t1-r2-call1-result.md)
+[a0](tools/t1-r2-call1-call.md) · [a1](tools/t1-r2-call1-result.md)
 
 ↓7.3k(+6k) ↑388(+327) · (0.7%/1.0M) · 6.147s
 
