@@ -102,6 +102,19 @@ fn directory_stamp(name: &str) -> Option<(String, &str)> {
     Some((raw, id))
 }
 
+fn recorded_tool_calls(dir: &Path) -> Option<u64> {
+    let session = crate::session::import("gev", &dir.join(EVENTS)).ok()?;
+    if session.raw_records.is_empty() {
+        return None;
+    }
+    let count = session
+        .activities
+        .iter()
+        .filter(|activity| matches!(activity.kind, super::Kind::Tool | super::Kind::Retrieval))
+        .count();
+    u64::try_from(count).ok()
+}
+
 fn read_entry(path: PathBuf) -> Entry {
     let meta = saved_summary(&path, "meta.json").unwrap_or_default();
     let state = saved_summary(&path, "state.json").unwrap_or_default();
@@ -121,6 +134,10 @@ fn read_entry(path: PathBuf) -> Entry {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let (stamp, name_id) =
         directory_stamp(&name).map_or((None, name.as_ref()), |(stamp, id)| (Some(stamp), id));
+    let tool_calls = meta
+        .tool_calls
+        .or(state.tool_calls)
+        .or_else(|| recorded_tool_calls(&path));
     Entry {
         id: id
             .or_else(|| header.session_id.filter(|id| !id.is_empty()))
@@ -132,8 +149,9 @@ fn read_entry(path: PathBuf) -> Entry {
             .or(stamp),
         turns: meta.turns.or(state.turns),
         rounds: meta.rounds.or(state.rounds),
-        // History can be compacted, and last_turn_summary is per turn.
-        tool_calls: meta.tool_calls.or(state.tool_calls),
+        // History can be compacted, and last_turn_summary is per turn, so
+        // fall back to executions recorded in the event stream.
+        tool_calls,
     }
 }
 

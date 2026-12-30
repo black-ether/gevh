@@ -116,11 +116,11 @@ fn list_uses_saved_totals_and_orders_by_start_time() {
         }),
         json!({
             "id":"older-id", "path":older, "title":null, "started_at":"2026-12-30T11:00:00+01:00",
-            "turns":0, "rounds":0, "tool_calls":null
+            "turns":0, "rounds":0, "tool_calls":0
         }),
         json!({
             "id":"old-id", "path":old, "title":null, "started_at":"2026-12-30T09:00:00Z",
-            "turns":null, "rounds":null, "tool_calls":null
+            "turns":null, "rounds":null, "tool_calls":0
         }),
         json!({
             "id":"stamped-id", "path":stamped, "title":null, "started_at":"2026-12-30T08:00:00Z",
@@ -134,6 +134,62 @@ fn list_uses_saved_totals_and_orders_by_start_time() {
     assert_eq!(rows(&list(&[])), expected);
     assert_eq!(rows(&list(&["--limit", "1"])), expected[..1]);
     assert!(rows(&list(&["--limit", "0"])).is_empty());
+}
+
+#[test]
+fn list_counts_executions_from_recording_and_nulls_only_unavailable() {
+    let temp = TestDir::new();
+    let root = temp.0.join("sessions");
+    let recorded = root.join("recorded");
+    fs::create_dir_all(recorded.join("payloads")).unwrap();
+    let events = [
+        json!({"kind":"session_start","session_id":"recorded-id","ts":"2026-12-30T10:00:00Z"}),
+        json!({"kind":"turn_start","session_id":"recorded-id","turn_id":1,"question":"Count","ts":"2026-12-30T10:00:01Z"}),
+        json!({"kind":"request_end","session_id":"recorded-id","turn_id":1,"request_id":1,"response":"payloads/response.json","ts":"2026-12-30T10:00:02Z"}),
+        json!({"kind":"retrieval","session_id":"recorded-id","turn_id":1,"request_id":1,"retrieval_id":1,"payload":"payloads/result.txt","ts":"2026-12-30T10:00:03Z"}),
+    ];
+    fs::write(
+        recorded.join("events.jsonl"),
+        events
+            .iter()
+            .map(|event| format!("{event}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    fs::write(
+        recorded.join("payloads/response.json"),
+        json!({
+            "content":"Running two tools.",
+            "native":{
+                "finish_reason":"tool_calls",
+                "tool_calls":[
+                    {"provider_call_id":"a","ordinal":0,"name":"shell","arguments":"{}"},
+                    {"provider_call_id":"b","ordinal":1,"name":"shell","arguments":"{}"}
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(recorded.join("payloads/result.txt"), "result").unwrap();
+
+    let unavailable = root.join("unavailable");
+    fs::create_dir(&unavailable).unwrap();
+    fs::write(unavailable.join("events.jsonl"), "not json\n").unwrap();
+
+    let output = temp
+        .command()
+        .arg("--list")
+        .arg("--sessions-root")
+        .arg(&root)
+        .output()
+        .unwrap();
+    let listed = rows(&output);
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0]["id"], "recorded-id");
+    assert_eq!(listed[0]["tool_calls"], 3);
+    assert_eq!(listed[1]["id"], "unavailable");
+    assert_eq!(listed[1]["tool_calls"], Value::Null);
 }
 
 #[test]
