@@ -564,6 +564,101 @@ fn flow_live_ingestion_follows_newly_revealed_round_without_future_leak() {
 }
 
 #[test]
+fn flow_live_auto_unfolds_current_hidden_section_and_restores_on_live_off() {
+    use super::workspace::{Lifecycle, LiveBinding};
+    let (prefix, full) = two_round_snapshots();
+    let mut binding = LiveBinding::waiting(ShellId(4), "codex");
+    binding.state = Lifecycle::Following;
+    binding.installed = Some(prefix);
+    let mut app = App::new();
+    let live = app.ws.insert_synthetic(SessionSource::Live(binding));
+    let view = app.view().id();
+    assert!(app.bind_session_view(view, live));
+    app.detail_settings.flow = true;
+    app.detail_settings
+        .set_section(SectionKind::FinalAnswer, SectionState::Hide);
+    let detail = split_detail(&mut app);
+    app.toggle_live(detail);
+    let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+    let mut frame_text = |app: &mut App| {
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        body_text(app, &terminal, detail)
+    };
+    // Current section is configured Hide, but live mode unfolds it.
+    let screen = frame_text(&mut app);
+    assert!(screen.contains("LIVE-FIRST-ANSWER"), "{screen}");
+
+    // New round becomes current: it unfolds, the previous one hides again.
+    app.ws.get_mut(live).unwrap().live_mut().unwrap().installed = Some(full);
+    app.sync_session(live);
+    let screen = frame_text(&mut app);
+    assert!(screen.contains("LIVE-SECOND-ANSWER"), "{screen}");
+    assert!(!screen.contains("LIVE-FIRST-ANSWER"), "{screen}");
+
+    // Manually folding the current section is respected, not fought.
+    let key = app
+        .detail_sections(detail)
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| key.contains("Final Answer"))
+        .last()
+        .expect("current Final Answer section is rendered");
+    app.toggle_detail_section(detail, &key);
+    let screen = frame_text(&mut app);
+    assert!(!screen.contains("LIVE-SECOND-ANSWER"), "{screen}");
+
+    // Turning live off restores the configured Hide exactly.
+    app.toggle_live(detail);
+    let screen = frame_text(&mut app);
+    assert!(!screen.contains("LIVE-SECOND-ANSWER"), "{screen}");
+    assert!(!screen.contains("LIVE-FIRST-ANSWER"), "{screen}");
+}
+
+#[test]
+fn non_flow_live_auto_unfolds_current_hidden_section_and_restores_on_live_off() {
+    use super::workspace::{Lifecycle, LiveBinding};
+    let (prefix, _full) = two_round_snapshots();
+    let mut binding = LiveBinding::waiting(ShellId(4), "codex");
+    binding.state = Lifecycle::Following;
+    binding.installed = Some(prefix);
+    let mut app = App::new();
+    let live = app.ws.insert_synthetic(SessionSource::Live(binding));
+    let view = app.view().id();
+    assert!(app.bind_session_view(view, live));
+    app.detail_settings.flow = false;
+    app.detail_settings
+        .set_section(SectionKind::FinalAnswer, SectionState::Hide);
+    let detail = split_detail(&mut app);
+    app.toggle_live(detail);
+    let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+    let mut frame_text = |app: &mut App| {
+        terminal.draw(|f| crate::ui::draw(f, app)).unwrap();
+        body_text(app, &terminal, detail)
+    };
+    let screen = frame_text(&mut app);
+    assert!(screen.contains("LIVE-FIRST-ANSWER"), "{screen}");
+
+    app.toggle_live(detail);
+    let screen = frame_text(&mut app);
+    assert!(!screen.contains("LIVE-FIRST-ANSWER"), "{screen}");
+}
+
+#[test]
+fn stick_bottom_catches_growth_until_user_scrolls_up() {
+    let mut viewport = TextViewport::default();
+    viewport.stick_bottom = true;
+    assert_eq!(viewport.fit(10, 30), 30);
+    // Document grows: view catches up to the new bottom.
+    assert_eq!(viewport.fit(10, 45), 45);
+    // Scrolling up disarms; further growth does not yank the view.
+    viewport.scroll_by(-5);
+    assert_eq!(viewport.fit(10, 60), 40);
+    // Scrolling back to the bottom re-arms.
+    viewport.scroll_by(100);
+    assert_eq!(viewport.fit(10, 80), 80);
+}
+
+#[test]
 fn flow_panes_keep_independent_viewports_and_section_disclosure() {
     let (mut app, detail_a) = flow_app("codex.jsonl", Some(0));
     let detail_b = app

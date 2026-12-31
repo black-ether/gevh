@@ -58,6 +58,10 @@ pub(crate) struct TextViewport {
     pub(crate) search_match: Option<crate::execution::MatchTarget>,
     pub(super) event: Option<DetailTarget>,
     pub(super) scroll: u16,
+    /// Stick to the document bottom as it grows (live Detail catch-up).
+    /// Armed when live mode starts or the live target changes; scrolling
+    /// up disarms it, scrolling back to the bottom re-arms it.
+    pub(crate) stick_bottom: bool,
     pub(super) page: u16,
     pub(super) max_scroll: u16,
     flow_delta: i32,
@@ -83,13 +87,23 @@ impl TextViewport {
     pub(crate) fn fit(&mut self, page: u16, max_scroll: usize) -> u16 {
         self.page = page;
         self.max_scroll = max_scroll.min(usize::from(u16::MAX)) as u16;
-        self.scroll = self.scroll.min(self.max_scroll);
+        if self.stick_bottom {
+            self.scroll = self.max_scroll;
+        } else {
+            self.scroll = self.scroll.min(self.max_scroll);
+        }
         self.scroll
     }
 
     pub(super) fn scroll_by(&mut self, rows: i16) {
         self.flow_delta = self.flow_delta.saturating_add(i32::from(rows));
+        if rows < 0 {
+            self.stick_bottom = false;
+        }
         self.scroll = self.scroll.saturating_add_signed(rows).min(self.max_scroll);
+        if rows > 0 && self.max_scroll > 0 && self.scroll >= self.max_scroll {
+            self.stick_bottom = true;
+        }
     }
 
     pub(super) fn handle_scroll_key(&mut self, code: KeyCode) -> bool {
@@ -116,6 +130,16 @@ impl TextViewport {
             _ => return false,
         }
         .min(self.max_scroll);
+        match code {
+            KeyCode::Char('k') | KeyCode::PageUp | KeyCode::Home => {
+                self.stick_bottom = false;
+            }
+            KeyCode::End => self.stick_bottom = true,
+            _ if self.max_scroll > 0 && self.scroll >= self.max_scroll => {
+                self.stick_bottom = true;
+            }
+            _ => {}
+        }
         true
     }
 
@@ -167,6 +191,7 @@ impl TextViewport {
 
     pub(crate) fn set_scroll(&mut self, value: u16) {
         self.scroll = value.min(self.max_scroll);
+        self.stick_bottom = self.max_scroll > 0 && self.scroll >= self.max_scroll;
     }
 
     pub(crate) fn focused_section(&self) -> Option<&str> {
@@ -584,6 +609,7 @@ impl App {
             metadata: view.viewport.metadata,
             expansion: view.viewport.section_expansion().clone(),
             reveals: view.viewport.section_reveals().clone(),
+            auto_reveal_current: view.live && record.live().is_some(),
         })
     }
 
@@ -672,6 +698,8 @@ impl App {
             palette: &palette,
             player: record.playback(),
             rate: self.win.reveal_rate,
+            auto_reveal_place: (detail.live && record.live().is_some())
+                .then(|| Self::flow_place_for_round(self.live_round_id(session).as_deref())),
         };
         let (start, end) = if end.key() < anchor.key() {
             (end, anchor)
@@ -1123,6 +1151,8 @@ impl App {
                 palette,
                 player,
                 rate: reveal_rate,
+                auto_reveal_place: (live && record.live().is_some())
+                    .then(|| Self::flow_place_for_round(live_round.as_deref())),
             };
             flow.cache.begin_prepare();
             let mut align_bottom = end;
@@ -1136,6 +1166,11 @@ impl App {
                 flow.offset = 0;
                 flow.active_round = flow.place.round_id().map(str::to_owned);
                 jump_applied = true;
+                if live && flow.live_follow {
+                    // Catch up to the newest text, not the round top: the
+                    // current section may be auto-unfolded at the bottom.
+                    align_bottom = true;
+                }
             } else if home {
                 flow.place = FlowPlace::Session;
                 flow.offset = 0;
@@ -1364,6 +1399,9 @@ impl App {
                 view.viewport = TextViewport::default();
             }
             view.viewport.show(event.clone());
+            if view.live && (was_flow || previous_event != event) {
+                view.viewport.stick_bottom = true;
+            }
             if was_flow || previous_event != event {
                 view.cache.clear();
             }
@@ -1433,7 +1471,7 @@ impl App {
 
     /// The interactive disclosure sections of the grouped Detail currently shown
     /// in this pane, with their default collapsed state.
-    fn detail_sections(&self, pane: crate::bsp::PaneId) -> Vec<(String, bool)> {
+    pub(super) fn detail_sections(&self, pane: crate::bsp::PaneId) -> Vec<(String, bool)> {
         if self
             .detail_view(pane)
             .is_none_or(|view| view.viewport.metadata)
@@ -2285,6 +2323,7 @@ impl App {
         view.live = !view.live;
         view.pinned = None;
         view.flow.reset_navigation();
+        view.viewport.stick_bottom = view.live;
         self.prepare_detail(pane);
         self.detail_scroll_drag = None;
     }

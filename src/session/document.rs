@@ -492,7 +492,23 @@ impl Document {
         expansion: &BTreeMap<String, bool>,
         reveals: &BTreeSet<String>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, reveals, false);
+        self.apply_detail_settings_mode(settings, expansion, reveals, false, false);
+    }
+
+    /// Apply settings while temporarily revealing the current section — the
+    /// last non-Metadata section and its ancestors — even when its kind is
+    /// configured Fold or Hide. Used by live Detail so the newest text is
+    /// visible as it arrives; nothing is stored, so turning live off
+    /// restores the configured presentation exactly. A section the user
+    /// folded manually (explicit expansion override) is respected and
+    /// blocks the auto-reveal for its whole chain.
+    pub(crate) fn apply_detail_settings_with_auto_reveal(
+        &mut self,
+        settings: &DetailSettings,
+        expansion: &BTreeMap<String, bool>,
+        reveals: &BTreeSet<String>,
+    ) {
+        self.apply_detail_settings_mode(settings, expansion, reveals, false, true);
     }
 
     /// Apply settings while retaining folded subtrees in the block stream.
@@ -502,7 +518,7 @@ impl Document {
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, &BTreeSet::new(), true);
+        self.apply_detail_settings_mode(settings, expansion, &BTreeSet::new(), true, false);
     }
 
     fn apply_detail_settings_mode(
@@ -511,6 +527,7 @@ impl Document {
         expansion: &BTreeMap<String, bool>,
         reveals: &BTreeSet<String>,
         preserve_fold: bool,
+        auto_reveal_current: bool,
     ) {
         let old = std::mem::take(&mut self.blocks);
         let mut filtered = Vec::with_capacity(old.len());
@@ -554,6 +571,37 @@ impl Document {
             }
             filtered.push(block);
         }
+
+        let merged_reveals;
+        let reveals = if auto_reveal_current {
+            let mut chain: Vec<String> = Vec::new();
+            let mut depth = u8::MAX;
+            for block in filtered.iter().rev() {
+                if !matches!(block.kind, BlockKind::Section(_))
+                    || block.section_key.is_empty()
+                    || block.section_kind == Some(SectionKind::Metadata)
+                    || block.section_depth >= depth
+                {
+                    continue;
+                }
+                depth = block.section_depth;
+                chain.push(block.section_key.clone());
+                if depth <= 1 {
+                    break;
+                }
+            }
+            if chain.iter().any(|key| expansion.get(key) == Some(&false)) {
+                chain.clear();
+            }
+            merged_reveals = {
+                let mut merged = reveals.clone();
+                merged.extend(chain);
+                merged
+            };
+            &merged_reveals
+        } else {
+            reveals
+        };
 
         let mut result = Vec::with_capacity(filtered.len());
         let mut skip_depth: Option<u8> = None;

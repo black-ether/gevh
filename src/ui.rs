@@ -5085,6 +5085,10 @@ fn draw_detail_content(
     let expanded = app
         .detail_view(pane)
         .is_some_and(|view| view.viewport.metadata);
+    // Live mode temporarily unfolds the current section (Fold/Hide
+    // included); turning live off restores configured presentation.
+    let auto_reveal_current = app.detail_view(pane).is_some_and(|view| view.live)
+        && detail_record.is_some_and(|record| record.live().is_some());
     let is_round_target = imported.as_ref().is_some_and(|(s, _)| {
         !in_context
             && target_activity
@@ -5187,6 +5191,7 @@ fn draw_detail_content(
                             &section_expansion,
                             &section_reveals,
                             focused_section.as_deref(),
+                            auto_reveal_current,
                         ),
                     );
                     (
@@ -5243,6 +5248,7 @@ fn draw_detail_content(
                             &section_expansion,
                             &section_reveals,
                             focused_section.as_deref(),
+                            auto_reveal_current,
                         ),
                     );
                     (
@@ -5299,6 +5305,7 @@ fn draw_detail_content(
                             &section_expansion,
                             &section_reveals,
                             focused_section.as_deref(),
+                            auto_reveal_current,
                         ),
                     );
                     (
@@ -5368,6 +5375,7 @@ fn draw_detail_content(
                                     &section_expansion,
                                     &section_reveals,
                                     focused_section.as_deref(),
+                                    auto_reveal_current,
                                 ),
                             );
                             header_lines = header;
@@ -5417,6 +5425,7 @@ fn draw_detail_content(
                                     &section_expansion,
                                     &section_reveals,
                                     focused_section.as_deref(),
+                                    auto_reveal_current,
                                 ),
                             )
                             .1
@@ -5438,6 +5447,7 @@ fn draw_detail_content(
                                             &section_expansion,
                                             &section_reveals,
                                             focused_section.as_deref(),
+                                            auto_reveal_current,
                                         ),
                                     );
                                 detail_sections = rendered.sections;
@@ -5456,6 +5466,7 @@ fn draw_detail_content(
                                             &section_expansion,
                                             &section_reveals,
                                             focused_section.as_deref(),
+                                            auto_reveal_current,
                                         ),
                                     );
                                 detail_sections = rendered.sections;
@@ -5474,6 +5485,7 @@ fn draw_detail_content(
                                             &section_expansion,
                                             &section_reveals,
                                             focused_section.as_deref(),
+                                            auto_reveal_current,
                                         ),
                                     );
                                 detail_sections = rendered.sections;
@@ -8035,6 +8047,7 @@ mod tests {
                     metadata: false,
                     expansion: Default::default(),
                     reveals: Default::default(),
+                    auto_reveal_current: false,
                 },
                 context: false,
                 palette,

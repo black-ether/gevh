@@ -734,6 +734,10 @@ pub(crate) struct FlowContext<'a> {
     pub(crate) palette: &'a Palette,
     pub(crate) player: Option<&'a crate::session::playback::Playback>,
     pub(crate) rate: u32,
+    /// Live Detail: temporarily unfold the current section of this place
+    /// even when its kind is configured Fold/Hide. `None` outside live mode,
+    /// so configured presentation applies exactly as stored.
+    pub(crate) auto_reveal_place: Option<FlowPlace>,
 }
 
 impl FlowContext<'_> {
@@ -752,6 +756,7 @@ struct FlowDocKey {
     section_reveals: BTreeSet<String>,
     reveal: Option<DetailRevealKey>,
     palette: Palette,
+    auto_reveal_current: bool,
 }
 
 struct FlowDoc {
@@ -1029,7 +1034,19 @@ impl FlowCache {
             };
             document.push_metadata_section("Metadata", key, !expanded, &lines);
         }
-        document.apply_detail_settings_with_reveals(input.settings, input.expansion, input.reveals);
+        if input.auto_reveal_place.as_ref() == Some(place) {
+            document.apply_detail_settings_with_auto_reveal(
+                input.settings,
+                input.expansion,
+                input.reveals,
+            );
+        } else {
+            document.apply_detail_settings_with_reveals(
+                input.settings,
+                input.expansion,
+                input.reveals,
+            );
+        }
         let mut body = Body {
             lines: Vec::new(),
             maps: Vec::new(),
@@ -1095,6 +1112,7 @@ impl FlowCache {
             section_reveals: local_reveals,
             reveal: input.reveal_key(),
             palette: *input.palette,
+            auto_reveal_current: input.auto_reveal_place.as_ref() == Some(place),
         };
         let existing = self
             .docs
@@ -3062,6 +3080,28 @@ pub(crate) fn detail(
     playback_detail(s, view, palette, None, 0).0
 }
 
+/// Section disclosure inputs for a Detail document build: manual expansion
+/// overrides, temporary reveals, focused section, and whether live mode
+/// auto-unfolds the current section (Fold/Hide included, nothing stored).
+pub(crate) type SectionDisclosure<'a> = (
+    &'a BTreeMap<String, bool>,
+    &'a BTreeSet<String>,
+    Option<&'a str>,
+    bool,
+);
+
+fn apply_section_disclosure(
+    document: &mut document::Document,
+    settings: &DetailSettings,
+    sections: SectionDisclosure<'_>,
+) {
+    if sections.3 {
+        document.apply_detail_settings_with_auto_reveal(settings, sections.0, sections.1);
+    } else {
+        document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    }
+}
+
 pub(crate) fn playback_detail(
     s: &Session,
     view: &SemanticActivity<'_>,
@@ -3077,7 +3117,7 @@ pub(crate) fn playback_detail(
         palette,
         player,
         rate,
-        (&expansion, &reveals, None),
+        (&expansion, &reveals, None, false),
     );
     (detail.lines, detail.pending)
 }
@@ -3088,7 +3128,7 @@ pub(crate) fn content_playback_detail_interactive(
     palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     content_playback_detail_with_settings(
         s,
@@ -3108,7 +3148,7 @@ pub(crate) fn content_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -3126,7 +3166,7 @@ pub(crate) fn content_playback_detail_with_settings(
         current_section_kind: None,
     };
     let mut document = document::content(s, view);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -3145,7 +3185,7 @@ pub(crate) fn grouped_playback_detail_interactive(
     _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     grouped_playback_detail_with_settings(
         s,
@@ -3165,7 +3205,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -3183,7 +3223,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
         current_section_kind: None,
     };
     let mut document = document::inference(s, group);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -3201,7 +3241,7 @@ pub(crate) fn action_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -3219,7 +3259,7 @@ pub(crate) fn action_playback_detail_with_settings(
         current_section_kind: None,
     };
     let mut document = document::action(s, group);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -3239,7 +3279,7 @@ pub(crate) fn round_detail_with_header(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> (Vec<document::SummaryHeaderLine>, GroupedDetail) {
     let model = round.model();
     let mut body = Body {
@@ -3258,7 +3298,7 @@ pub(crate) fn round_detail_with_header(
         current_section_kind: None,
     };
     let mut document = document::round(s, &round);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     let header = document.summary_header_lines();
     body.document(&document);
     let drop = header.len().min(body.lines.len());
@@ -3436,7 +3476,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -3454,7 +3494,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
         current_section_kind: None,
     };
     let mut document = document::supplementary(s);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -3472,7 +3512,7 @@ pub(crate) fn turn_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -3490,7 +3530,7 @@ pub(crate) fn turn_playback_detail_with_settings(
         current_section_kind: None,
     };
     let mut document = document::turn(s, &turn);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -3618,7 +3658,7 @@ pub(crate) fn execution_playback_detail_with_settings(
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
-    sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
+    sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
     let mut body = Body {
         lines: vec![],
@@ -3636,7 +3676,7 @@ pub(crate) fn execution_playback_detail_with_settings(
         current_section_kind: None,
     };
     let mut document = document::execution(s, &execution);
-    document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+    apply_section_disclosure(&mut document, settings, sections);
     body.document(&document);
     let pending = body.reveal.is_some_and(|r| r.pending);
     GroupedDetail {
@@ -4610,7 +4650,7 @@ mod tests {
             None,
             0,
             &settings,
-            (&expansion, &reveals, None),
+            (&expansion, &reveals, None, false),
         );
         assert_eq!(headers.len(), 2);
         assert!(headers[0].parts.iter().any(|part| {

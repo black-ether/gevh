@@ -55,6 +55,9 @@ pub(crate) struct DetailDocKey {
     pub metadata: bool,
     pub expansion: BTreeMap<String, bool>,
     pub reveals: BTreeSet<String>,
+    /// Live Detail auto-unfolds the current section; part of document
+    /// identity so toggling live rebuilds with configured presentation.
+    pub auto_reveal_current: bool,
 }
 
 /// A stable position inside a Detail document.
