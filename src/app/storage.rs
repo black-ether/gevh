@@ -52,6 +52,7 @@ impl App {
             return;
         }
         self.settings_page = next;
+        self.border_color_edit = None;
         if next == SettingsPage::DataStorage {
             self.storage_page_opened();
         } else if previous == SettingsPage::DataStorage {

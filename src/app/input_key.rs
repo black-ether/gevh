@@ -10,6 +10,35 @@ impl App {
             self.settings_open = self.shortcuts.edit(key);
             return;
         }
+        if let Some(mut edit) = self.border_color_edit.take() {
+            match (key.code, key.modifiers) {
+                (KeyCode::Esc, KeyModifiers::NONE) => return,
+                (KeyCode::Enter, KeyModifiers::NONE) => {
+                    let text = edit.input.text.iter().collect::<String>();
+                    let Some(color) = crate::appearance::parse_hex_color(&text) else {
+                        edit.error = Some("Use #rrggbb".into());
+                        self.border_color_edit = Some(edit);
+                        return;
+                    };
+                    match edit.field {
+                        BorderColorField::Focused => self.border_focused_color = Some(color),
+                        BorderColorField::Unfocused => self.border_unfocused_color = Some(color),
+                    }
+                    return;
+                }
+                (KeyCode::Char('u' | 'a'), KeyModifiers::CONTROL) => {
+                    edit.input.text.clear();
+                    edit.input.cursor = 0;
+                    edit.error = None;
+                }
+                _ => {
+                    edit.input.edit(key);
+                    edit.error = None;
+                }
+            }
+            self.border_color_edit = Some(edit);
+            return;
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Tab, KeyModifiers::NONE) => {
                 let next = self.settings_page.adjacent(false);
@@ -35,13 +64,20 @@ impl App {
             return;
         }
         match (self.settings_page, key.code) {
-            (_, KeyCode::Esc) => self.settings_open = false,
+            (_, KeyCode::Esc) => {
+                self.settings_open = false;
+                self.border_color_edit = None;
+            }
             (Display, KeyCode::Char('1')) => self.show_top_bar = !self.show_top_bar,
             (Display, KeyCode::Char('2')) => self.show_bottom_bar = !self.show_bottom_bar,
             (Display, KeyCode::Char('3')) => self.show_shortcut_hints = !self.show_shortcut_hints,
             (Display, KeyCode::Char('4')) => self.show_timeline = !self.show_timeline,
             (Theme, KeyCode::Char('1')) => self.theme = self.theme.next(),
             (Theme, KeyCode::Char('2')) => self.border_style = self.border_style.next(),
+            (Theme, KeyCode::Char('3')) => self.begin_border_color_edit(BorderColorField::Focused),
+            (Theme, KeyCode::Char('4')) => {
+                self.begin_border_color_edit(BorderColorField::Unfocused)
+            }
             (Session, KeyCode::Char('1')) => {
                 self.session_colors.input = self.session_colors.input.next(ColorChoice::BRICKS)
             }
@@ -86,6 +122,24 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn begin_border_color_edit(&mut self, field: BorderColorField) {
+        let current = match field {
+            BorderColorField::Focused => self.border_focused_color,
+            BorderColorField::Unfocused => self.border_unfocused_color,
+        };
+        let text = current
+            .and_then(crate::appearance::format_hex_color)
+            .unwrap_or_default();
+        self.border_color_edit = Some(BorderColorEdit {
+            field,
+            input: PromptInput {
+                cursor: text.chars().count(),
+                text: text.chars().collect(),
+            },
+            error: None,
+        });
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, viewport_h: u16) {

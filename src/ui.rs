@@ -116,6 +116,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Each pane records its own hit rectangles before the dividers are drawn. A zoomed pane is
     // the only pane drawn, so every hit rectangle describes the maximized view.
     let zoomed = app.zoomed();
+    let workspace = app.workspace_area(tree_area);
     let panes = app.pane_areas(tree_area);
     let focused_id = app.win.layout.focus();
     for p in &panes {
@@ -125,10 +126,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Split lines still exist in the tree; they are simply not on screen while zoomed.
     hits.dividers = match zoomed {
         Some(_) => Vec::new(),
-        None => app.win.layout.dividers(tree_area),
+        None => app.win.layout.dividers(workspace),
     };
     if app.border_style == crate::appearance::BorderStyle::Modern {
-        draw_modern_separators(frame, app, &panes, &hits.dividers, &palette);
+        draw_modern_borders(frame, app, tree_area, &panes, &hits.dividers, &palette);
     } else {
         for d in &hits.dividers {
             // The line itself: a dim rule, brighter while it is being dragged.
@@ -152,7 +153,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         }
     }
     if zoomed.is_some() {
-        draw_zoom_badge(frame, tree_area, &palette);
+        draw_zoom_badge(frame, workspace, &palette);
     }
     if app.show_shortcut_hints {
         draw_keys(frame, app, chunks[2]);
@@ -1368,7 +1369,7 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
     let height = screen.height.min(match app.settings_page {
         SettingsPage::Shortcuts => 20,
         SettingsPage::Display => 8,
-        SettingsPage::Theme => 8,
+        SettingsPage::Theme => 10,
         SettingsPage::Recording => 8,
         SettingsPage::Session => 15,
         SettingsPage::Monitoring => 8,
@@ -1400,11 +1401,31 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
             (" Settings / Display ".into(), lines)
         }
         SettingsPage::Theme => {
-            let lines = [
+            use crate::app::BorderColorField;
+            let editing = |field: BorderColorField| {
+                app.border_color_edit
+                    .as_ref()
+                    .filter(|edit| edit.field == field)
+            };
+            let value = |field: BorderColorField, color: Option<Color>| match editing(field) {
+                Some(edit) => format!("{}▏", edit.input.text.iter().collect::<String>()),
+                None => color
+                    .and_then(crate::appearance::format_hex_color)
+                    .unwrap_or_else(|| "default".into()),
+            };
+            let mut lines = vec![
                 Line::from(format!(" 1 Color theme           {}", app.theme.label())),
                 Line::from(format!(
                     " 2 Pane border style     {}",
                     app.border_style.label()
+                )),
+                Line::from(format!(
+                    " 3 Focused border color  {}",
+                    value(BorderColorField::Focused, app.border_focused_color)
+                )),
+                Line::from(format!(
+                    " 4 Unfocused border color {}",
+                    value(BorderColorField::Unfocused, app.border_unfocused_color)
                 )),
                 Line::from(vec![
                     Span::raw(" Preview "),
@@ -1412,10 +1433,15 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
                     Span::styled(" Accent ", Style::new().fg(Color::Black).bg(palette.accent)),
                     Span::styled(" Link ", Style::new().fg(palette.link)),
                 ]),
-            ]
-            .into_iter()
-            .chain(settings_navigation())
-            .collect();
+            ];
+            if let Some(error) = app
+                .border_color_edit
+                .as_ref()
+                .and_then(|edit| edit.error.as_deref())
+            {
+                lines.push(Line::from(format!("   {error}")));
+            }
+            lines.extend(settings_navigation());
             (" Settings / Theme ".into(), lines)
         }
         SettingsPage::Recording => {
@@ -2989,11 +3015,13 @@ fn separator_glyph(up: bool, down: bool, left: bool, right: bool) -> &'static st
     }
 }
 
-/// Modern split panes have no pane box. The divider cells become a single-cell separator grid
-/// with junctions; the focused pane's perimeter wins shared cells and uses the focused color.
-fn draw_modern_separators(
+/// Modern split panes have no pane box. The workspace gets one outer frame and the divider
+/// cells become a single-cell separator grid with junctions; the focused pane's perimeter wins
+/// shared cells and uses the focused color.
+fn draw_modern_borders(
     f: &mut Frame,
     app: &App,
+    outer: Rect,
     panes: &[crate::bsp::Pane],
     dividers: &[crate::bsp::Divider],
     palette: &Palette,
@@ -3001,6 +3029,16 @@ fn draw_modern_separators(
     use std::collections::{HashMap, HashSet};
 
     let mut cells = HashSet::new();
+    if outer.width > 0 && outer.height > 0 {
+        for x in outer.x..outer.right() {
+            cells.insert((x, outer.y));
+            cells.insert((x, outer.bottom() - 1));
+        }
+        for y in outer.y..outer.bottom() {
+            cells.insert((outer.x, y));
+            cells.insert((outer.right() - 1, y));
+        }
+    }
     for divider in dividers {
         for y in divider.line.y..divider.line.bottom() {
             for x in divider.line.x..divider.line.right() {
@@ -7750,6 +7788,7 @@ mod tests {
         assert_eq!(app.border_style, crate::appearance::BorderStyle::Vintage);
         press(&mut app, KeyCode::Esc);
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let pane = app.hits.pane_rects[0].1;
         assert_eq!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "╭");
     }
 
@@ -8246,11 +8285,164 @@ mod tests {
         app.toggle_zoom();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let tree = app.hits.tree.unwrap().0;
+        let pane = app.hits.pane_rects[0].1;
+        assert_eq!(
+            pane,
+            Rect::new(tree.x + 1, tree.y + 1, tree.width - 2, tree.height - 2)
+        );
         assert!(app.hits.dividers.is_empty());
-        let row: String = (tree.x..tree.right())
-            .map(|x| terminal.backend().buffer()[(x, tree.y)].symbol())
+        let row: String = (pane.x..pane.right())
+            .map(|x| terminal.backend().buffer()[(x, pane.y)].symbol())
             .collect();
         assert!(row.contains(" ZOOM "), "{row}");
-        assert!(app.hits.tabs.iter().any(|(_, _, rect)| rect.y == tree.y));
+        assert!(app.hits.tabs.iter().any(|(_, _, rect)| rect.y == pane.y));
+        assert_eq!(terminal.backend().buffer()[(tree.x, tree.y)].symbol(), "┌");
+    }
+
+    #[test]
+    fn modern_workspace_frame_shows_focused_segments_and_tees() {
+        use crate::appearance::BorderStyle;
+        use crate::bsp::Dir;
+
+        let mut app = App::new();
+        app.border_style = BorderStyle::Modern;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let tree = app.hits.tree.unwrap().0;
+        let pane = app.hits.pane_rects[0].1;
+        assert_eq!(
+            pane,
+            Rect::new(tree.x + 1, tree.y + 1, tree.width - 2, tree.height - 2)
+        );
+        assert!(app.hits.dividers.is_empty());
+        let palette = app.theme.palette();
+        let buffer = terminal.backend().buffer();
+        for (point, glyph) in [
+            ((tree.x, tree.y), "┌"),
+            ((tree.right() - 1, tree.y), "┐"),
+            ((tree.x, tree.bottom() - 1), "└"),
+            ((tree.right() - 1, tree.bottom() - 1), "┘"),
+            ((tree.x + tree.width / 2, tree.y), "─"),
+            ((tree.x, tree.y + tree.height / 2), "│"),
+        ] {
+            assert_eq!(buffer[point].symbol(), glyph, "{point:?}");
+            assert_eq!(buffer[point].fg, palette.border, "{point:?}");
+        }
+
+        let focused_color = Color::Rgb(1, 2, 3);
+        let unfocused_color = Color::Rgb(4, 5, 6);
+        app.border_focused_color = Some(focused_color);
+        app.border_unfocused_color = Some(unfocused_color);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(tree.x, tree.y)].fg, focused_color);
+
+        let mut app = App::new();
+        app.split_focused_layout(Dir::Horizontal, 0.5).unwrap();
+        app.split_focused_layout(Dir::Vertical, 0.5).unwrap();
+        let wall = 0;
+        app.win.layout.set_focus(wall);
+        app.split_focused_layout(Dir::Vertical, 0.5).unwrap();
+        app.win.layout.set_focus(wall);
+        app.border_style = BorderStyle::Modern;
+        app.border_focused_color = Some(focused_color);
+        app.border_unfocused_color = Some(unfocused_color);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let tree = app.hits.tree.unwrap().0;
+        let panes = app.hits.pane_rects.clone();
+        let focused = panes.iter().find(|(id, _)| *id == wall).unwrap().1;
+        let other = panes
+            .iter()
+            .find(|(id, rect)| *id != wall && rect.y == focused.y && rect.x > focused.x)
+            .unwrap()
+            .1;
+        let buffer = terminal.backend().buffer();
+        let top_tee = (focused.right(), tree.y);
+        assert_eq!(buffer[top_tee].symbol(), "┬");
+        assert_eq!(buffer[top_tee].fg, focused_color);
+        let left_tee = (tree.x, focused.bottom());
+        assert_eq!(buffer[left_tee].symbol(), "├");
+        assert_eq!(buffer[left_tee].fg, focused_color);
+        let right_tee = (tree.right() - 1, focused.bottom());
+        assert_eq!(buffer[right_tee].symbol(), "┤");
+        assert_eq!(buffer[right_tee].fg, unfocused_color);
+        let bottom_tee = (focused.right(), tree.bottom() - 1);
+        assert_eq!(buffer[bottom_tee].symbol(), "┴");
+        assert_eq!(buffer[bottom_tee].fg, unfocused_color);
+        let top_right = (other.x + 1, tree.y);
+        assert_eq!(buffer[top_right].symbol(), "─");
+        assert_eq!(buffer[top_right].fg, unfocused_color);
+    }
+
+    #[test]
+    fn theme_settings_edit_border_colors_and_reject_invalid_hex() {
+        use crossterm::event::KeyEvent;
+
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
+        };
+        let type_text = |app: &mut App, text: &str| {
+            for character in text.chars() {
+                app.handle_key(
+                    KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                    24,
+                );
+            }
+        };
+        press(&mut app, KeyCode::F(12));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings_page, SettingsPage::Theme);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let screen = terminal.backend().to_string();
+        assert!(screen.contains("Focused border color"), "{screen}");
+        assert!(screen.contains("Unfocused border color"), "{screen}");
+
+        press(&mut app, KeyCode::Char('3'));
+        type_text(&mut app, "#112233");
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("#112233"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.border_focused_color, Some(Color::Rgb(0x11, 0x22, 0x33)));
+        assert!(app.border_color_edit.is_none());
+        assert!(app
+            .appearance_preferences()
+            .contains("border_focused_color=#112233\n"));
+
+        press(&mut app, KeyCode::Char('3'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 24);
+        type_text(&mut app, "not-a-color");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.border_focused_color, Some(Color::Rgb(0x11, 0x22, 0x33)));
+        assert!(app.border_color_edit.is_some());
+        assert!(app
+            .appearance_preferences()
+            .contains("border_focused_color=#112233\n"));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Use #rrggbb"));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.border_color_edit.is_none());
+        assert!(app.settings_open);
+        assert_eq!(app.border_focused_color, Some(Color::Rgb(0x11, 0x22, 0x33)));
+
+        press(&mut app, KeyCode::Char('4'));
+        type_text(&mut app, "#aAbBcC");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.border_unfocused_color,
+            Some(Color::Rgb(0xaa, 0xbb, 0xcc))
+        );
+        let prefs = app.appearance_preferences();
+        assert!(prefs.contains("border_focused_color=#112233\n"), "{prefs}");
+        assert!(
+            prefs.contains("border_unfocused_color=#aabbcc\n"),
+            "{prefs}"
+        );
+        let mut restored = App::new();
+        restored.restore_appearance(&prefs);
+        assert_eq!(restored.border_focused_color, app.border_focused_color);
+        assert_eq!(restored.border_unfocused_color, app.border_unfocused_color);
     }
 }

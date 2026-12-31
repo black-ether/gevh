@@ -66,11 +66,27 @@ impl App {
             .filter(|id| *id == self.win.layout.focus() && self.win.layout.contains(*id))
     }
 
+    /// The area available to panes inside the workspace rectangle. Modern keeps one
+    /// cell around the workspace for the outer frame.
+    pub(crate) fn workspace_area(&self, area: Rect) -> Rect {
+        if self.border_style == crate::appearance::BorderStyle::Modern {
+            Rect {
+                x: area.x.saturating_add(1),
+                y: area.y.saturating_add(1),
+                width: area.width.saturating_sub(2),
+                height: area.height.saturating_sub(2),
+            }
+        } else {
+            area
+        }
+    }
+
     /// The panes to draw and hit-test this frame: the whole tree, or the zoomed pane alone.
     ///
     /// Every hit rectangle is recorded from this list, so mouse routing follows zoom without a
     /// second geometry path.
     pub(crate) fn pane_areas(&self, area: Rect) -> Vec<crate::bsp::Pane> {
+        let area = self.workspace_area(area);
         match self.zoomed() {
             Some(id) => vec![crate::bsp::Pane { id, area }],
             None => self.win.layout.panes(area),

@@ -718,6 +718,19 @@ pub(crate) enum StorageButton {
     Cancel,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BorderColorField {
+    Focused,
+    Unfocused,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct BorderColorEdit {
+    pub field: BorderColorField,
+    pub input: PromptInput,
+    pub error: Option<String>,
+}
+
 pub use catalog::Harness;
 pub use codex_watch::codex_sessions_dir;
 pub(crate) use window::{LayoutKey, ParkedLayout, ParkedShell, PendingShell, WindowState};
@@ -815,6 +828,7 @@ pub struct App {
     pub(crate) closed_searches: std::collections::BTreeMap<SessionId, search::SessionSearchState>,
     pub settings_page: SettingsPage,
     pub(crate) storage_page: storage::StoragePageState,
+    pub(crate) border_color_edit: Option<BorderColorEdit>,
     pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
     pub(crate) recording_directory_override: Option<std::path::PathBuf>,
     /// Persistent Notepad files live here; `None` means tests/unconfigured
@@ -1278,6 +1292,7 @@ impl App {
             closed_searches: std::collections::BTreeMap::new(),
             settings_page: SettingsPage::default(),
             storage_page: storage::StoragePageState::default(),
+            border_color_edit: None,
             storage_roots_override: None,
             recording_directory_override: None,
             notes_directory: None,
@@ -2873,6 +2888,11 @@ impl App {
                 prompt.input.paste(text);
                 prompt.error = None;
             }
+            return;
+        }
+        if let Some(edit) = &mut self.border_color_edit {
+            edit.input.paste(text);
+            edit.error = None;
             return;
         }
         if self.layout_menu.is_some()
