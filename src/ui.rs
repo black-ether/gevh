@@ -1873,19 +1873,7 @@ fn git_checkout_label(repository: &crate::session::Repository) -> Option<String>
 fn draw_header(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
     let metrics = app.system_metrics;
     let usage = |value: Option<u8>| value.map_or("—".into(), |value| format!("{value}%"));
-    let palette = app.theme.palette();
-    let git = app.git_repository.as_ref().and_then(git_checkout_label);
-    let git_width = git.as_ref().map_or(0, |text| text.width());
     let width = usize::from(area.width);
-    let reserve = if git_width > 0 && width > git_width + 8 {
-        git_width + 2
-    } else if git_width > 0 && git_width <= width {
-        git_width
-    } else {
-        0
-    };
-    let metrics_width = width.saturating_sub(reserve);
-    let width = metrics_width;
     let indicators = |compact| {
         let rates = |value: Option<(u64, u64)>, first_label, second_label| {
             value.map_or("—".into(), |(first, second)| {
@@ -1927,8 +1915,8 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         Some(suffix) => format!("{text}{suffix}"),
         None => text.to_owned(),
     };
-    let metrics_area = Rect::new(area.x, area.y, metrics_width as u16, area.height);
-    let rendered = trunc(&text, metrics_width);
+    let metrics_area = Rect::new(area.x, area.y, area.width, area.height);
+    let rendered = trunc(&text, width);
     if let Some(suffix) = suffix.as_deref() {
         if let Some(prefix) = rendered.strip_suffix(suffix) {
             let x = metrics_area.x + UnicodeWidthStr::width(prefix) as u16;
@@ -1939,22 +1927,6 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         }
     }
     f.render_widget(Paragraph::new(rendered), metrics_area);
-    if let Some(git) = git {
-        if reserve > 0 {
-            let git_area = Rect::new(
-                area.right().saturating_sub(git_width as u16),
-                area.y,
-                git_width as u16,
-                area.height,
-            );
-            f.render_widget(
-                Paragraph::new(trunc(&git, usize::from(git_area.width)))
-                    .right_aligned()
-                    .style(Style::new().fg(palette.muted)),
-                git_area,
-            );
-        }
-    }
 }
 
 /// Draws the wall of one Session view and records its scrollable content rectangle.
@@ -6480,7 +6452,6 @@ fn draw_timeline(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
 }
 
 fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
-    use crate::app::BottomField;
     let palette = app.theme.palette();
     if let Some(feedback) = &app.feedback {
         let color = if feedback.contains("unavailable")
@@ -6498,7 +6469,6 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         );
         return;
     }
-    let mut x = area.x;
     let mut area = area;
     if app.playback().is_some() && !app.show_timeline {
         area.width -= timeline_toggle(f, app, area, hits).width;
@@ -6507,48 +6477,24 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         f.render_widget(Paragraph::new(message), area);
         return;
     }
+    let mut x = area.x;
+    if let Some(git) = app.git_repository.as_ref().and_then(git_checkout_label) {
+        let width = UnicodeWidthStr::width(git.as_str()).min(usize::from(area.width));
+        if width > 0 {
+            let rect = Rect::new(x, area.y, width as u16, 1);
+            f.render_widget(
+                Paragraph::new(trunc(&git, width)).style(Style::new().fg(palette.muted)),
+                rect,
+            );
+            x = rect.right();
+            if x < area.right() {
+                x += 1;
+            }
+        }
+    }
     let focused_record = app
         .inspected_record()
         .filter(|record| record.bottom_status_available());
-    let has_status = focused_record
-        .and_then(|record| record.snapshot())
-        .is_some();
-    let available = area.right().saturating_sub(x).saturating_sub(4);
-    for (field, label, short, tiny) in [
-        (BottomField::Provider, "Provider", "Prv", "P"),
-        (BottomField::Model, "Model", "Mdl", "M"),
-        (BottomField::Profile, "Profile", "Prf", "Pf"),
-    ] {
-        let text = if has_status {
-            let text = match available {
-                44.. => format!("{label}: -- ▾"),
-                32.. => format!("{label} ▾"),
-                22.. => format!("{short} ▾"),
-                _ => format!("{tiny}▾"),
-            };
-            text
-        } else {
-            let value = field.options()[app.bottom_values[field as usize]];
-            if available >= 54 {
-                format!(" {label}: {value} ▾ ")
-            } else if area.width >= 60 {
-                format!("{label}:{value}▾")
-            } else if available < 27 {
-                format!("{value}▾")
-            } else {
-                format!(" {value} ▾ ")
-            }
-        };
-        let rect = Rect::new(
-            x,
-            area.y,
-            (text.width() as u16).min(area.right().saturating_sub(x)),
-            1,
-        );
-        f.render_widget(Paragraph::new(text).style(key_style(&palette)), rect);
-        hits.bottom_buttons.push((field, rect));
-        x = rect.right() + 1;
-    }
     if let (Some(record), Some(snapshot)) =
         (focused_record, focused_record.and_then(|r| r.snapshot()))
     {
@@ -6556,46 +6502,6 @@ fn draw_bottom_bar(f: &mut Frame, app: &App, area: Rect, hits: &mut HitRects) {
         if free > 0 {
             draw_session_bottom_status(f, app, record, snapshot, area, x, free, &palette, hits);
         }
-    }
-    if let Some((field, selected)) = app.bottom_menu {
-        let Some((_, anchor)) = hits
-            .bottom_buttons
-            .iter()
-            .find(|(button, _)| *button == field)
-        else {
-            return;
-        };
-        let options = app.bottom_options(field);
-        let width = 12;
-        let height = options.len() as u16 + 2;
-        let popup = Rect::new(
-            anchor.x.min(area.right().saturating_sub(width)),
-            area.y.saturating_sub(height),
-            width,
-            height,
-        );
-        let rows: Vec<Line> = options
-            .iter()
-            .enumerate()
-            .map(|(i, option)| {
-                Line::styled(
-                    format!(" {option}"),
-                    if i == selected {
-                        key_style(&palette)
-                    } else {
-                        Style::new().fg(Color::White)
-                    },
-                )
-            })
-            .collect();
-        f.render_widget(Clear, popup);
-        f.render_widget(
-            Paragraph::new(rows)
-                .block(Block::bordered())
-                .style(Style::new().bg(palette.surface)),
-            popup,
-        );
-        hits.bottom_popup = Some(popup);
     }
 }
 
@@ -7440,11 +7346,16 @@ mod tests {
 
     #[test]
     fn imported_workspace_retains_controls_and_status() {
-        use crossterm::event::{KeyCode, KeyEvent};
         let s = crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
             .unwrap();
         let mut app = App::from_session(s);
         app.open_prompt_workspace();
+        let checkout = crate::session::Repository {
+            branch: Some("main".into()),
+            head: Some("aaaa111122223333444455556666777788889999".into()),
+            ..Default::default()
+        };
+        app.git_repository = Some(checkout);
         for width in [120, 80, 60, 40, 24, 12] {
             let mut terminal = Terminal::new(TestBackend::new(width, 18)).unwrap();
             terminal.draw(|f| draw(f, &mut app)).unwrap();
@@ -7452,6 +7363,15 @@ mod tests {
                 .map(|x| terminal.backend().buffer()[(x, 17)].symbol())
                 .collect();
             assert!(!row.contains("Ollama") && !row.contains("p1"));
+            assert!(
+                !row.contains("Provider")
+                    && !row.contains("Model")
+                    && !row.contains("Profile")
+                    && !row.contains("Prv")
+                    && !row.contains("Mdl")
+                    && !row.contains("Prf"),
+                "{row}"
+            );
             assert!(!row.contains("diagnostics"), "{row}");
             assert!(!row.contains("read only"), "{row}");
             assert!(
@@ -7459,12 +7379,7 @@ mod tests {
                 "{row}"
             );
             if width >= 40 {
-                assert_eq!(app.hits.bottom_buttons.len(), 3);
-            }
-            if width >= 60 {
-                for name in ["Provider", "Model", "Profile"] {
-                    assert!(row.contains(name), "{row}")
-                }
+                assert!(row.starts_with("main · aaaa111"), "{width}: {row}");
             }
             if width == 120 {
                 let span = app.snapshot().unwrap().recorded_span().unwrap();
@@ -7478,13 +7393,8 @@ mod tests {
                     assert!(screen.contains(name))
                 }
                 assert!(!screen.contains("Follow · Execution"));
-                app.bottom_menu = Some((crate::app::BottomField::Provider, 0));
-                terminal.draw(|f| draw(f, &mut app)).unwrap();
-                assert!(terminal.backend().to_string().contains("OpenAI"));
-                for code in [KeyCode::Down, KeyCode::Enter] {
-                    app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 8)
-                }
-                assert_eq!(app.bottom_values, [0; 3]);
+                assert!(!screen.contains("OpenAI"));
+                assert!(!screen.contains("Provider:"));
                 assert_eq!(app.view().sel, Some(0));
             }
         }
@@ -7498,6 +7408,12 @@ mod tests {
         use crossterm::event::KeyEvent;
         for width in [40, 80] {
             let mut app = App::new();
+            let checkout = crate::session::Repository {
+                branch: Some("main".into()),
+                head: Some("aaaa111122223333444455556666777788889999".into()),
+                ..Default::default()
+            };
+            app.git_repository = Some(checkout);
             let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
             // A resize attempt without a split previously generated a status message.
             app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 8);
@@ -7510,19 +7426,24 @@ mod tests {
                     .collect()
             };
             assert!(row(&terminal, 10).contains("Settings"));
-            assert!(row(&terminal, 11).contains("Ollama"));
+            assert!(row(&terminal, 11).starts_with("main · aaaa111"));
             assert!(!terminal.backend().to_string().contains("nothing to resize"));
             app.show_bottom_bar = false;
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             assert_eq!(app.hits.pane_rects[0].1.height, 10);
-            assert!(app.hits.bottom_buttons.is_empty());
         }
     }
 
     #[test]
-    fn bottom_bar_has_only_glyph_mode_and_three_dropdowns_at_supported_widths() {
+    fn bottom_bar_has_git_label_and_no_dropdowns_at_supported_widths() {
         for width in [40, 60, 120] {
             let mut app = App::new();
+            let checkout = crate::session::Repository {
+                branch: Some("main".into()),
+                head: Some("aaaa111122223333444455556666777788889999".into()),
+                ..Default::default()
+            };
+            app.git_repository = Some(checkout);
             let mut terminal = Terminal::new(TestBackend::new(width, 12)).unwrap();
             terminal.draw(|frame| draw(frame, &mut app)).unwrap();
             let text: String = (0..width)
@@ -7533,89 +7454,55 @@ mod tests {
                 "{text}"
             );
             assert!(!text.trim().is_empty(), "{text}");
+            assert!(text.starts_with("main · aaaa111"), "{text}");
             for value in ["Ollama", "--", "p1"] {
-                assert!(text.contains(value), "{text}");
+                assert!(!text.contains(value), "{text}");
+            }
+            for label in ["Provider", "Model", "Profile", "Prv", "Mdl", "Prf"] {
+                assert!(!text.contains(label), "{text}");
             }
             for metric in [
                 "events", "fps", "frames", "draw", "CPU", "scroll", "wake", "live",
             ] {
                 assert!(!text.contains(metric), "{text}");
             }
-            assert_eq!(app.hits.bottom_buttons.len(), 3);
-            for (_, rect) in &app.hits.bottom_buttons {
-                assert!(rect.width > 0 && rect.right() <= width);
-            }
-            if width >= 60 {
-                for label in ["Provider:", "Model:", "Profile:"] {
-                    assert!(text.contains(label));
-                }
-            }
         }
     }
 
     #[test]
-    fn bottom_dropdowns_select_with_mouse_and_keyboard_and_dismiss() {
-        use crate::app::BottomField;
-        use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-        let mut app = App::new();
-        let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
-        let click = |app: &mut App, x, y| {
-            app.handle_mouse(
-                MouseEvent {
-                    kind: MouseEventKind::Down(MouseButton::Left),
-                    column: x,
-                    row: y,
-                    modifiers: KeyModifiers::NONE,
-                },
-                8,
-            )
+    fn bottom_bar_places_git_label_before_status_and_keeps_feedback() {
+        let s = crate::session::import("codex", std::path::Path::new("tests/fixtures/codex.jsonl"))
+            .unwrap();
+        let mut app = App::from_session(s);
+        let checkout = crate::session::Repository {
+            branch: Some("main".into()),
+            head: Some("aaaa111122223333444455556666777788889999".into()),
+            ..Default::default()
         };
-        for (index, field) in [
-            BottomField::Provider,
-            BottomField::Model,
-            BottomField::Profile,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            let button = app.hits.bottom_buttons[index].1;
-            click(&mut app, button.x, button.y);
-            assert_eq!(app.bottom_menu, Some((field, 0)));
-            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-            let popup = app.hits.bottom_popup.unwrap();
-            let last = field.options().len() - 1;
-            click(&mut app, popup.x + 1, popup.y + 1 + last as u16);
-            assert_eq!(app.bottom_values[index], last);
-            assert!(app.bottom_menu.is_none());
-            click(&mut app, button.x, button.y);
-            for _ in 0..4 {
-                app.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 8);
-            }
-            app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 8);
-            app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 8);
-            assert_eq!(app.bottom_values[index], 1.min(last));
-            click(&mut app, button.x, button.y);
-            app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 8);
-            assert!(app.bottom_menu.is_none());
-            click(&mut app, button.x, button.y);
-            click(&mut app, 0, 1);
-            assert!(app.bottom_menu.is_none());
-        }
+        app.git_repository = Some(checkout);
+        let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        let button = app.hits.bottom_buttons[2].1;
-        click(&mut app, button.x, button.y);
-        terminal.resize(Rect::new(0, 0, 40, 12)).unwrap();
-        terminal.backend_mut().resize(40, 12);
+        let row = |terminal: &Terminal<TestBackend>, y: u16| -> String {
+            (0..160)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect()
+        };
+        let bottom = row(&terminal, 23);
+        assert!(bottom.starts_with("main · aaaa111"), "{bottom}");
+        assert!(bottom.contains("codex"), "{bottom}");
+        let after_label = &bottom["main · aaaa111".len()..];
+        assert!(after_label.contains("codex"), "{bottom}");
+        assert!(
+            !bottom.contains("Provider") && !bottom.contains("Profile"),
+            "{bottom}"
+        );
+        app.show_feedback("Copied recording path");
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        let popup = app.hits.bottom_popup.unwrap();
-        assert!(popup.right() <= 40 && popup.bottom() <= 11);
-        click(&mut app, popup.x + 1, popup.y + 2);
-        assert_eq!(app.bottom_values[2], 1);
-        app.show_bottom_bar = false;
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(app.hits.bottom_buttons.is_empty());
-        assert!(app.hits.bottom_popup.is_none());
+        let feedback = row(&terminal, 23);
+        assert!(
+            feedback.trim_start().starts_with("Copied recording path"),
+            "{feedback}"
+        );
     }
 
     #[test]
@@ -7773,10 +7660,15 @@ mod tests {
     }
 
     #[test]
-    fn narrow_screen_shows_metrics_above_the_wall_and_glyph_mode_below() {
+    fn narrow_screen_shows_metrics_above_the_wall_and_git_label_below() {
         let mut app = App::new();
         app.glyphs = Glyphs::Emoji;
-        app.git_repository = None;
+        let checkout = crate::session::Repository {
+            branch: Some("main".into()),
+            head: Some("aaaa111122223333444455556666777788889999".into()),
+            ..Default::default()
+        };
+        app.git_repository = Some(checkout);
         app.system_metrics = crate::metrics::Metrics {
             cpu: Some(100),
             ram: Some(100),
@@ -7797,7 +7689,7 @@ mod tests {
             "CPU100% RAM100% Disk R8W4/s Net ↓2↑1…"
         );
         assert!(!row(&terminal, 11).contains(" emoji "));
-        assert!(!row(&terminal, 11).trim().is_empty());
+        assert!(row(&terminal, 11).starts_with("main · aaaa111"));
 
         terminal.resize(Rect::new(0, 0, 100, 12)).unwrap();
         terminal.backend_mut().resize(100, 12);

@@ -66,23 +66,6 @@ pub enum Glyphs {
     Emoji,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BottomField {
-    Provider,
-    Model,
-    Profile,
-}
-
-impl BottomField {
-    pub(crate) fn options(self) -> &'static [&'static str] {
-        match self {
-            Self::Provider => &["Ollama", "OpenAI"],
-            Self::Model => &["--"],
-            Self::Profile => &["p1", "p2", "p3"],
-        }
-    }
-}
-
 pub const TAB_TYPES: [(&str, Option<pane::Kind>); 6] = [
     ("Session", Some(pane::Kind::Wall)),
     ("Details", Some(pane::Kind::Detail)),
@@ -352,8 +335,6 @@ pub struct HitRects {
     pub(crate) timeline_track: Option<Rect>,
     pub(crate) playback_buttons: Vec<(PlaybackAction, Rect)>,
     pub(crate) live_buttons: Vec<(crate::bsp::PaneId, Rect)>,
-    pub(crate) bottom_buttons: Vec<(BottomField, Rect)>,
-    pub(crate) bottom_popup: Option<Rect>,
     pub layout_button: Option<Rect>,
     pub layout_menu: Option<(Rect, usize)>,
     pub wall: Rect,
@@ -432,8 +413,6 @@ impl HitRects {
             && self.timeline_track == other.timeline_track
             && self.playback_buttons == other.playback_buttons
             && self.live_buttons == other.live_buttons
-            && self.bottom_buttons == other.bottom_buttons
-            && self.bottom_popup == other.bottom_popup
             && self.layout_button == other.layout_button
             && self.layout_menu == other.layout_menu
             && self.wall == other.wall
@@ -547,7 +526,6 @@ impl FileLink {
 enum WorkspaceMenuTarget {
     Tab(TabId),
     TabAction(TabMenuAction),
-    Bottom(BottomField),
     Layout(String),
     Shell(std::path::PathBuf),
     Detached(ShellId),
@@ -814,8 +792,6 @@ pub struct App {
     pub quit: bool,
     pub confirm_quit: bool,
     pub(crate) pending_discard: Option<PendingDiscard>,
-    pub(crate) bottom_values: [usize; 3],
-    pub(crate) bottom_menu: Option<(BottomField, usize)>,
     pub layout_menu: Option<usize>,
     pub layout_name: Option<CustomShell>,
     pub settings_open: bool,
@@ -1278,8 +1254,6 @@ impl App {
             pending_discard: None,
             pending_terminal_replace: None,
             note_conflict: None,
-            bottom_values: [0; 3],
-            bottom_menu: None,
             layout_menu: None,
             layout_name: None,
             layout_presets: Vec::new(),
@@ -1540,9 +1514,6 @@ impl App {
                     .into_iter()
                     .map(|row| Target::TabAction(row.action)),
             );
-        }
-        if self.hits.bottom_popup.is_some() {
-            menus.extend(self.bottom_menu.map(|(field, _)| Target::Bottom(field)));
         }
         if let Some(popup) = self.hits.layout_menu {
             menus.extend(visible_menu_rows(self.layout_labels(), popup).map(Target::Layout));
@@ -2827,10 +2798,6 @@ impl App {
         self.clipboard_copy.take()
     }
 
-    pub(crate) fn bottom_options(&self, field: BottomField) -> &'static [&'static str] {
-        field.options()
-    }
-
     /// Move the selection in the view that is receiving the key. `pane` names the
     /// receiving pane; this stage resolves it to the one existing view.
     fn move_sel(&mut self, view_id: SessionViewId, dir: i8, viewport_h: u16) {
@@ -2903,7 +2870,6 @@ impl App {
             return;
         }
         if self.layout_menu.is_some()
-            || self.bottom_menu.is_some()
             || self.tab_menu.is_some() && self.custom_shell.is_none()
             || self.discover_menu.is_some()
         {

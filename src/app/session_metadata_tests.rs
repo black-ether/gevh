@@ -275,6 +275,12 @@ fn closing_the_final_session_view_clears_stale_bottom_status_and_copy_target() {
         "aaaa111122223333",
         SessionTitle::Established("Alpha".into()),
     ));
+    let checkout = crate::session::Repository {
+        branch: Some("main".into()),
+        head: Some("aaaa111122223333444455556666777788889999".into()),
+        ..Default::default()
+    };
+    app.git_repository = Some(checkout);
     let pane = app.win.layout.focus();
     let row = bottom_row(&mut app, 160, 24);
     assert!(row.contains("…22223333") && row.contains("Alpha"), "{row}");
@@ -292,7 +298,11 @@ fn closing_the_final_session_view_clears_stale_bottom_status_and_copy_target() {
     let row = bottom_row(&mut app, 160, 24);
     assert!(!row.contains("…22223333"), "{row}");
     assert!(!row.contains("Alpha"), "{row}");
-    assert!(row.contains("Ollama") || row.contains("Provider"), "{row}");
+    assert!(row.starts_with("main · aaaa111"), "{row}");
+    assert!(
+        !row.contains("Ollama") && !row.contains("Provider") && !row.contains("Profile"),
+        "{row}"
+    );
     assert!(app.hits.session_path_buttons.is_empty());
     click(&mut app, copy_rect);
     assert!(app.take_clipboard_copy().is_none());
@@ -329,6 +339,12 @@ fn empty_session_view_and_completed_open_recording_bottom_status() {
         "aaaa111122223333",
         SessionTitle::Established("Alpha".into()),
     ));
+    let checkout = crate::session::Repository {
+        branch: Some("main".into()),
+        head: Some("aaaa111122223333444455556666777788889999".into()),
+        ..Default::default()
+    };
+    app.git_repository = Some(checkout);
     let pane = app.win.layout.focus();
     for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
         if let Some(tab) = app.tab_id_for_kind(pane, kind) {
@@ -343,7 +359,11 @@ fn empty_session_view_and_completed_open_recording_bottom_status() {
     let row = bottom_row(&mut app, 160, 24);
     assert!(!row.contains("…22223333"), "{row}");
     assert!(!row.contains("Alpha"), "{row}");
-    assert!(row.contains("Ollama") || row.contains("Provider"), "{row}");
+    assert!(row.starts_with("main · aaaa111"), "{row}");
+    assert!(
+        !row.contains("Ollama") && !row.contains("Provider") && !row.contains("Profile"),
+        "{row}"
+    );
 
     // Waiting placeholders have nothing loaded or detected yet: the status
     // section stays empty instead of showing "Waiting for recording".

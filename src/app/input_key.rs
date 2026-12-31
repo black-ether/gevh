@@ -158,27 +158,6 @@ impl App {
             return;
         }
 
-        if let Some((field, selected)) = self.bottom_menu {
-            match key.code {
-                KeyCode::Esc => self.bottom_menu = None,
-                KeyCode::Up => self.bottom_menu = Some((field, selected.saturating_sub(1))),
-                KeyCode::Down => {
-                    self.bottom_menu = Some((
-                        field,
-                        (selected + 1).min(self.bottom_options(field).len() - 1),
-                    ));
-                }
-                KeyCode::Enter => {
-                    if !self.pane_imported(self.win.layout.focus()) {
-                        self.bottom_values[field as usize] = selected;
-                    }
-                    self.bottom_menu = None;
-                }
-                _ => {}
-            }
-            return;
-        }
-
         if self.detail_settings_menu.is_some() && self.handle_detail_settings_key(key) {
             return;
         }

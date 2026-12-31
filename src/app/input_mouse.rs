@@ -520,7 +520,6 @@ impl App {
                 .filter(|rect| rect.contains((m.column, m.row).into()))
             {
                 self.layout_menu = None;
-                self.bottom_menu = None;
                 self.open_detached_menu_at(rect);
                 return;
             }
@@ -698,7 +697,6 @@ impl App {
             }
             if self.hits.timeline_toggle.is_some_and(|r| r.contains(point)) {
                 self.show_timeline = !self.show_timeline;
-                self.bottom_menu = None;
                 return;
             }
             if let Some(&(action, _)) = self
@@ -707,7 +705,6 @@ impl App {
                 .iter()
                 .find(|(_, r)| r.contains(point))
             {
-                self.bottom_menu = None;
                 self.layout_menu = None;
                 self.tab_menu = None;
                 self.shell_menu = None;
@@ -726,42 +723,6 @@ impl App {
                 self.copy_session_recording_path(session);
                 return;
             }
-            if let Some((field, _)) = self
-                .hits
-                .bottom_buttons
-                .iter()
-                .find(|(_, rect)| rect.contains(point))
-            {
-                let field = *field;
-                self.bottom_menu = if self.bottom_menu.is_some_and(|(open, _)| open == field) {
-                    None
-                } else {
-                    Some((field, self.bottom_values[field as usize]))
-                };
-                self.layout_menu = None;
-                self.tab_menu = None;
-                self.shell_menu = None;
-                self.detached_menu = None;
-                self.session_menu = None;
-                self.discover_menu = None;
-                return;
-            }
-        }
-        if let Some((field, _)) = self.bottom_menu {
-            if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                if let Some(rect) = self.hits.bottom_popup.filter(|rect| rect.contains(point)) {
-                    if !self.pane_imported(self.win.layout.focus())
-                        && m.row > rect.y
-                        && m.row < rect.bottom() - 1
-                        && m.column > rect.x
-                        && m.column < rect.right() - 1
-                    {
-                        self.bottom_values[field as usize] = usize::from(m.row - rect.y - 1);
-                    }
-                }
-                self.bottom_menu = None;
-            }
-            return;
         }
 
         if m.kind == MouseEventKind::Down(MouseButton::Left)

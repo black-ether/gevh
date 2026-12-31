@@ -1206,7 +1206,6 @@ impl App {
                 .session_search
                 .as_ref()
                 .is_some_and(|search| search.focused)
-            && self.bottom_menu.is_none()
             && self.notepad_paste_menu.is_none()
     }
 

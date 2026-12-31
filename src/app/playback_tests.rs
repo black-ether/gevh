@@ -50,10 +50,21 @@ fn timeline_controls_across_splits_resize_and_replaced_tabs() {
         let mut app = load("context-window.jsonl");
         app.win.ascii_playback = ascii;
         app.open_prompt_workspace();
+        let checkout = crate::session::Repository {
+            branch: Some("main".into()),
+            head: Some("aaaa111122223333444455556666777788889999".into()),
+            ..Default::default()
+        };
+        app.git_repository = Some(checkout);
         for width in [40, 60, 80, 120] {
             let text = frame(&mut app, width);
             let bar = text.lines().nth_back(1).unwrap();
-            assert_eq!(app.hits.bottom_buttons.len(), 3, "{bar}");
+            let bottom = text.lines().last().unwrap();
+            assert!(bottom.starts_with("main · aaaa111"), "{bottom}");
+            assert!(
+                !bottom.contains("Provider") && !bottom.contains("Profile"),
+                "{bottom}"
+            );
             assert_eq!(app.hits.playback_buttons.len(), 4);
             assert!(bar.contains("1.0"));
             assert!(bar.contains(if ascii { ">" } else { "" }), "{bar}");
@@ -100,6 +111,12 @@ fn timeline_controls_across_splits_resize_and_replaced_tabs() {
 #[test]
 fn timeline_visibility_clock_and_display_preferences() {
     let mut app = load("context-window.jsonl");
+    let checkout = crate::session::Repository {
+        branch: Some("main".into()),
+        head: Some("aaaa111122223333444455556666777788889999".into()),
+        ..Default::default()
+    };
+    app.git_repository = Some(checkout);
     let t = Instant::now();
     app.control_at(Faster, t);
     app.control_at(Toggle, t);
@@ -114,7 +131,12 @@ fn timeline_visibility_clock_and_display_preferences() {
     let hidden = frame(&mut app, 112);
     assert!(hidden.lines().last().unwrap().ends_with('▲'));
     assert!(app.hits.timeline_track.is_none() && app.hits.playback_buttons.is_empty());
-    assert_eq!(app.hits.bottom_buttons.len(), 3);
+    let bottom = hidden.lines().last().unwrap();
+    assert!(bottom.contains("main · aaaa111"), "{bottom}");
+    assert!(
+        !bottom.contains("Provider") && !bottom.contains("Profile"),
+        "{bottom}"
+    );
     assert!(app.playback_frame.is_none());
     let mut restored = load("context-window.jsonl");
     restored.restore_appearance(&app.appearance_preferences());

@@ -173,8 +173,13 @@ fn header_row(app: &mut App, width: u16, height: u16) -> String {
     lines(app, width, height).swap_remove(0)
 }
 
+fn bottom_row(app: &mut App, width: u16, height: u16) -> String {
+    let mut rows = lines(app, width, height);
+    rows.pop().unwrap()
+}
+
 #[test]
-fn top_bar_git_metadata_uses_current_checkout_not_recorded_branch() {
+fn bottom_bar_git_metadata_uses_current_checkout_not_recorded_branch() {
     let recorded_head = "aaaa111122223333444455556666777788889999";
     let actual_head = "bbbb111122223333444455556666777788889999";
     let mut app = App::from_session(snapshot_with(
@@ -195,28 +200,32 @@ fn top_bar_git_metadata_uses_current_checkout_not_recorded_branch() {
         Some(actual_head),
         RepositoryFileState::Modified,
     ));
-    let header = header_row(&mut app, 160, 24);
+    let bottom = bottom_row(&mut app, 160, 24);
     assert!(
-        header.contains("q3-terminal-recording · bbbb111"),
-        "{header}"
+        bottom.contains("q3-terminal-recording · bbbb111"),
+        "{bottom}"
     );
-    assert!(!header.contains("main · aaaa111"), "{header}");
-    assert!(!header.contains("Modified"), "{header}");
-    assert!(!header.contains("actual ·"), "{header}");
+    assert!(!bottom.contains("main · aaaa111"), "{bottom}");
+    assert!(!bottom.contains("Modified"), "{bottom}");
+    assert!(!bottom.contains("actual ·"), "{bottom}");
+    let header = header_row(&mut app, 160, 24);
+    assert!(!header.contains("q3-terminal-recording"), "{header}");
     let text = frame_text(&mut app, 160, 24);
     assert!(!text.contains("aaaa111"), "{text}");
 }
 
 #[test]
-fn top_bar_git_metadata_is_omitted_when_unavailable_and_keeps_layout() {
+fn bottom_bar_git_metadata_is_omitted_when_unavailable_and_keeps_layout() {
     let mut app = App::new();
     app.git_repository = None;
     let _ = frame_text(&mut app, 100, 24);
     let before = app.hits.pane_rects[0].1.height;
     let header = header_row(&mut app, 100, 24);
     assert!(header.contains("CPU"), "{header}");
-    assert!(!header.contains("q3-terminal-recording"), "{header}");
-    assert!(!header.contains("no commit"), "{header}");
+    let bottom = bottom_row(&mut app, 100, 24);
+    assert!(!bottom.contains("q3-terminal-recording"), "{bottom}");
+    assert!(!bottom.contains("no commit"), "{bottom}");
+    assert!(!bottom.contains("Provider"), "{bottom}");
     assert_eq!(app.hits.pane_rects[0].1.height, before);
 
     let mut with_git = App::new();
@@ -229,10 +238,13 @@ fn top_bar_git_metadata_is_omitted_when_unavailable_and_keeps_layout() {
     ));
     let _ = frame_text(&mut with_git, 100, 24);
     assert_eq!(with_git.hits.pane_rects[0].1.height, before);
+    let header_without_git = header_row(&mut app, 60, 24);
+    let header_with_git = header_row(&mut with_git, 60, 24);
+    assert_eq!(header_with_git, header_without_git);
 }
 
 #[test]
-fn top_bar_git_metadata_preserves_detached_unborn_and_narrow_widths() {
+fn bottom_bar_git_metadata_preserves_detached_unborn_and_narrow_widths() {
     let head = "1234567890abcdef1234567890abcdef12345678";
     let mut app = App::new();
     app.git_repository = Some(repository(
@@ -242,9 +254,9 @@ fn top_bar_git_metadata_preserves_detached_unborn_and_narrow_widths() {
         Some(head),
         RepositoryFileState::Modified,
     ));
-    let header = header_row(&mut app, 140, 24);
-    assert!(header.contains("detached · 1234567"), "{header}");
-    assert!(!header.contains("repo-one"), "{header}");
+    let bottom = bottom_row(&mut app, 140, 24);
+    assert!(bottom.contains("detached · 1234567"), "{bottom}");
+    assert!(!bottom.contains("repo-one"), "{bottom}");
 
     app.git_repository = Some(repository(
         "unborn",
@@ -253,8 +265,8 @@ fn top_bar_git_metadata_preserves_detached_unborn_and_narrow_widths() {
         None,
         RepositoryFileState::Unavailable,
     ));
-    let header = header_row(&mut app, 140, 24);
-    assert!(header.contains("main · no commit"), "{header}");
+    let bottom = bottom_row(&mut app, 140, 24);
+    assert!(bottom.contains("main · no commit"), "{bottom}");
 
     app.git_repository = Some(repository(
         "a-very-long-repository-name",
@@ -264,17 +276,17 @@ fn top_bar_git_metadata_preserves_detached_unborn_and_narrow_widths() {
         RepositoryFileState::StagedModified,
     ));
     for width in [140, 100, 80, 60, 40] {
-        let header = header_row(&mut app, width, 24);
+        let bottom = bottom_row(&mut app, width, 24);
         assert!(
-            header.chars().count() <= usize::from(width),
-            "{width}: {header}"
+            bottom.chars().count() <= usize::from(width),
+            "{width}: {bottom}"
         );
-        assert!(!header.contains(head), "{width}: {header}");
+        assert!(!bottom.contains(head), "{width}: {bottom}");
     }
 }
 
 #[test]
-fn recorded_playback_metadata_remains_internal_when_top_bar_is_live() {
+fn recorded_playback_metadata_remains_internal_when_bottom_bar_is_live() {
     let repo = |name: &str, branch: Option<&str>, detached: bool, head: Option<&str>| {
         serde_json::json!({
             "working_dir": format!("/work/{name}"),
@@ -308,8 +320,8 @@ fn recorded_playback_metadata_remains_internal_when_top_bar_is_live() {
         Some("dddd111122223333444455556666777788889999"),
         RepositoryFileState::Clean,
     ));
-    let header = header_row(&mut app, 140, 24);
-    assert!(header.contains("live-branch · dddd111"), "{header}");
+    let bottom = bottom_row(&mut app, 140, 24);
+    assert!(bottom.contains("live-branch · dddd111"), "{bottom}");
     app.seek(Duration::ZERO);
     assert_eq!(
         app.ws
@@ -321,9 +333,9 @@ fn recorded_playback_metadata_remains_internal_when_top_bar_is_live() {
             .as_deref(),
         Some("main")
     );
-    let header = header_row(&mut app, 140, 24);
-    assert!(header.contains("live-branch · dddd111"), "{header}");
-    assert!(!header.contains("alpha"), "{header}");
+    let bottom = bottom_row(&mut app, 140, 24);
+    assert!(bottom.contains("live-branch · dddd111"), "{bottom}");
+    assert!(!bottom.contains("alpha"), "{bottom}");
 
     app.seek(Duration::from_millis(3500));
     let recorded = app
@@ -340,8 +352,8 @@ fn recorded_playback_metadata_remains_internal_when_top_bar_is_live() {
         app.ws.default_session().repository(),
         SessionRepository::Cleared
     );
-    let header = header_row(&mut app, 140, 24);
-    assert!(header.contains("live-branch · dddd111"), "{header}");
+    let bottom = bottom_row(&mut app, 140, 24);
+    assert!(bottom.contains("live-branch · dddd111"), "{bottom}");
     app.seek(Duration::from_millis(5500));
     let recorded = app
         .ws
