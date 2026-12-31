@@ -1,0 +1,1 @@
+{"content":"Now checking the long command.","reasoning":"","native":{"finish_reason":"tool_calls","protocol":"openai_chat_completions_shell","tool_calls":[{"provider_call_id":"provider-c","ordinal":0,"name":"shell","arguments":"{\"command\":\"printf 'abcdefghijklmnopqrstuvwxyz ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789\\nend'\"}"}]}}

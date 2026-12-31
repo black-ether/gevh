@@ -1,0 +1,1 @@
+{"content":"Checking the saved results.","reasoning":"","native":{"finish_reason":"tool_calls","tool_calls":[{"provider_call_id":"overflow","name":"shell","arguments":"{\"command\": \"echo overflow\"}","ordinal":0},{"provider_call_id":"dead","name":"shell","arguments":"{\"command\": \"echo dead\"}","ordinal":1}]}}

@@ -521,7 +521,7 @@ fn write_text_block(out: &mut String, text: &str) {
     out.push('\n');
 }
 
-fn inline_code(text: &str) -> String {
+pub(super) fn inline_code(text: &str) -> String {
     let mut max = 0usize;
     let mut run = 0usize;
     for ch in text.chars() {
@@ -541,7 +541,7 @@ fn inline_code(text: &str) -> String {
     format!("{ticks}{pad}{text}{pad}{ticks}")
 }
 
-fn write_fenced(out: &mut String, content: &str, language: &str) {
+pub(super) fn write_fenced(out: &mut String, content: &str, language: &str) {
     ensure_blank(out);
     let mut max = 0usize;
     let mut run = 0usize;
@@ -587,7 +587,7 @@ fn clock(raw: &str) -> Option<time::OffsetDateTime> {
         .checked_to_offset(UtcOffset::UTC)
 }
 
-fn observed(t: time::OffsetDateTime, date: bool) -> String {
+pub(super) fn observed(t: time::OffsetDateTime, date: bool) -> String {
     let prefix = if date {
         format!("{:04}-{:02}-{:02} ", t.year(), u8::from(t.month()), t.day())
     } else {

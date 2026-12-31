@@ -1,0 +1,26 @@
+{"kind":"session_start","record_seq":1,"ts":"2026-12-30T10:00:01.000Z","provider":"Fixture","model":"saved-model"}
+{"kind":"turn_start","record_seq":2,"ts":"2026-12-30T10:00:02.000Z","turn_id":1,"question":"Collect the stored evidence."}
+{"kind":"request_start","record_seq":3,"ts":"2026-12-30T10:00:03.000Z","turn_id":1,"request_id":1,"protocol":"openai_chat_completions_shell","payload":"payloads/request.json","sha256":"42186583ea779527f7aff51d68f53c0b49900302df5c62070f758f23c7a80be6"}
+{"kind":"request_end","record_seq":4,"ts":"2026-12-30T10:00:04.000Z","turn_id":1,"request_id":1,"protocol":"openai_chat_completions_shell","response":"payloads/tools.json","outcome":"completed","sha256":"6bf95fe84d19361c5273cde97616290aef47487f6f9c38b7f4ba24e190723083","finish_reason":"tool_calls"}
+{"kind":"native_invocation","record_seq":5,"ts":"2026-12-30T10:00:05.000Z","turn_id":1,"request_id":1,"provider_call_id":"overflow","execution_id":10,"invocation_id":10}
+{"kind":"execution_start","record_seq":6,"ts":"2026-12-30T10:00:06.000Z","turn_id":1,"origin_turn":1,"origin_request":1,"execution_id":10,"invocation_id":10,"command":"echo overflow"}
+{"kind":"execution_end","record_seq":7,"ts":"2026-12-30T10:00:07.000Z","turn_id":1,"origin_turn":1,"origin_request":1,"execution_id":10,"invocation_id":10,"exit_code":0,"duration_ms":10,"observation":"Overflow excerpt.","artifact":{"path":"/gone/temp/old-overflow.txt"}}
+{"kind":"native_invocation","record_seq":8,"ts":"2026-12-30T10:00:08.000Z","turn_id":1,"request_id":1,"provider_call_id":"dead","execution_id":11,"invocation_id":11}
+{"kind":"execution_start","record_seq":9,"ts":"2026-12-30T10:00:09.000Z","turn_id":1,"origin_turn":1,"origin_request":1,"execution_id":11,"invocation_id":11,"command":"echo dead"}
+{"kind":"execution_end","record_seq":10,"ts":"2026-12-30T10:00:10.000Z","turn_id":1,"origin_turn":1,"origin_request":1,"execution_id":11,"invocation_id":11,"exit_code":0,"duration_ms":10,"observation":"A retained excerpt.","artifact":{"path":"/gone/temp/dead.txt"}}
+{"kind":"request_start","record_seq":11,"ts":"2026-12-30T10:00:11.000Z","turn_id":1,"request_id":2,"protocol":"openai_chat_completions_shell","payload":"payloads/request.json","sha256":"42186583ea779527f7aff51d68f53c0b49900302df5c62070f758f23c7a80be6"}
+{"kind":"request_end","record_seq":12,"ts":"2026-12-30T10:00:12.000Z","turn_id":1,"request_id":2,"protocol":"openai_chat_completions_shell","response":"payloads/empty.json","outcome":"completed","sha256":"3d4d1ad379f472ec1b100373bc78af3058b6d3c6e43e4538135cf7113396c9aa","finish_reason":"stop"}
+{"kind":"turn_end","record_seq":13,"ts":"2026-12-30T10:00:13.000Z","turn_id":1,"outcome":"answered"}
+{"kind":"turn_start","record_seq":14,"ts":"2026-12-30T10:00:14.000Z","turn_id":2,"question":"A failed request with lost payloads."}
+{"kind":"request_start","record_seq":15,"ts":"2026-12-30T10:00:15.000Z","turn_id":2,"request_id":1,"protocol":"openai_chat_completions_shell","payload":"payloads/gone-request.json"}
+{"kind":"request_end","record_seq":16,"ts":"2026-12-30T10:00:16.000Z","turn_id":2,"request_id":1,"protocol":"openai_chat_completions_shell","response":"payloads/gone-response.json","outcome":"error"}
+{"kind":"turn_end","record_seq":17,"ts":"2026-12-30T10:00:17.000Z","turn_id":2,"outcome":"error"}
+{"kind":"turn_start","record_seq":18,"ts":"2026-12-30T10:00:18.000Z","turn_id":3,"question":"A record with withheld payloads."}
+{"kind":"request_start","record_seq":19,"ts":"2026-12-30T10:00:19.000Z","turn_id":3,"request_id":1,"protocol":"openai_chat_completions_shell","payload":"payloads/redacted-request.json","redacted":true,"sha256":"9685e339fc22ae1e14526f7d8e745d0243bc8302fc8319e2b063866c48ceadd5"}
+{"kind":"request_end","record_seq":20,"ts":"2026-12-30T10:00:20.000Z","turn_id":3,"request_id":1,"protocol":"openai_chat_completions_shell","response":"payloads/redacted-response.json","outcome":"error","sha256":"b800229986a75db4f36dc6dcdf5a4d0ec7af7422fc20acbd3562baec61bedd1c","redacted":true}
+{"kind":"turn_end","record_seq":21,"ts":"2026-12-30T10:00:21.000Z","turn_id":3,"outcome":"error"}
+{"kind":"turn_start","record_seq":22,"ts":"2026-12-30T10:00:22.000Z","turn_id":4,"question":"A record with mismatched checksums."}
+{"kind":"request_start","record_seq":23,"ts":"2026-12-30T10:00:23.000Z","turn_id":4,"request_id":1,"protocol":"openai_chat_completions_shell","payload":"payloads/redacted-request.json","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"kind":"request_end","record_seq":24,"ts":"2026-12-30T10:00:24.000Z","turn_id":4,"request_id":1,"protocol":"openai_chat_completions_shell","response":"payloads/mismatched-response.json","outcome":"error","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}
+{"kind":"turn_end","record_seq":25,"ts":"2026-12-30T10:00:25.000Z","turn_id":4,"outcome":"error"}
+{"kind":"session_end","record_seq":26,"ts":"2026-12-30T10:00:26.000Z"}

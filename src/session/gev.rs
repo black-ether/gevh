@@ -581,6 +581,14 @@ fn update_command_output_for_tool(s: &mut Session, tool_index: usize, text: &str
     }
 }
 
+pub(super) fn response_calls<'a>(event: &'a Value, body: &'a Value) -> &'a [Value] {
+    let recorded = body["native"]["tool_calls"]
+        .as_array()
+        .filter(|calls| !calls.is_empty());
+    let event_calls = event["tool_calls"].as_array();
+    recorded.or(event_calls).map(Vec::as_slice).unwrap_or(&[])
+}
+
 fn native_request(
     s: &mut Session,
     bytes: Option<Vec<u8>>,
@@ -651,12 +659,7 @@ fn native_request(
                 round.usage = Some(p["usage"].clone());
             }
         }
-        let recorded = body["native"]["tool_calls"]
-            .as_array()
-            .filter(|calls| !calls.is_empty());
-        let event_calls = p["tool_calls"].as_array().filter(|calls| !calls.is_empty());
-        let calls: &[Value] = recorded.or(event_calls).map(Vec::as_slice).unwrap_or(&[]);
-        for (position, call) in calls.iter().enumerate() {
+        for (position, call) in response_calls(p, &body).iter().enumerate() {
             let provider_call_id = call["provider_call_id"]
                 .as_str()
                 .filter(|id| !id.is_empty())

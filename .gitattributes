@@ -1,1 +1,4 @@
 tests/fixtures/gev/*/payloads/* -text
+tests/fixtures/gev/*/artifacts/* -text
+tests/fixtures/gev/completeness/segments/* -text
+tests/fixtures/gev/completeness/trimmed-results/* -text
