@@ -842,7 +842,7 @@ fn search_finds_native_gev_reasoning_commands_results_and_file_changes() {
 
 #[test]
 fn search_and_selection_follow_reflowed_thinking_prose() {
-    let prose = "first prose line\nsecond-line-token continues here\n\nclosing paragraph";
+    let prose = "first prose line\nsecond-line-token\n\n continues here\n\nclosing paragraph";
     let session = codex_rows(&[
         json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
         json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question"}}),
@@ -852,6 +852,8 @@ fn search_and_selection_follow_reflowed_thinking_prose() {
     for flow in [false, true] {
         let mut app = App::from_session(session.clone());
         app.detail_settings.flow = flow;
+        app.detail_settings
+            .set_section(SectionKind::Thinking, SectionState::Open);
         let detail = split_detail(&mut app);
         app.view_mut().sel = Some(0);
         let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
@@ -861,7 +863,10 @@ fn search_and_selection_follow_reflowed_thinking_prose() {
             screen.contains("first prose line second-line-token continues here"),
             "flow={flow}: {screen}"
         );
-        assert!(screen.contains("closing paragraph"), "flow={flow}: {screen}");
+        assert!(
+            screen.contains("closing paragraph"),
+            "flow={flow}: {screen}"
+        );
 
         app.win.layout.set_focus(detail);
         open_search(&mut app);
@@ -901,12 +906,9 @@ fn search_and_selection_follow_reflowed_thinking_prose() {
             end.1,
         );
         frame(&mut app, &mut terminal);
-        let copied = app.take_selection_copy().unwrap_or_else(|| {
-            panic!("flow={flow}: selection copy unavailable")
-        });
-        assert_eq!(
-            copied, "second-line-token continues here",
-            "flow={flow}"
-        );
+        let copied = app
+            .take_selection_copy()
+            .unwrap_or_else(|| panic!("flow={flow}: selection copy unavailable"));
+        assert_eq!(copied, "second-line-token continues here", "flow={flow}");
     }
 }

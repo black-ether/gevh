@@ -1606,6 +1606,81 @@ struct ProseLine {
     text: String,
     map: Vec<Option<usize>>,
     break_after: usize,
+    leading_whitespace: bool,
+}
+
+fn is_tight_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        ',' | '.'
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
+            | '，'
+            | '。'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '、'
+    )
+}
+
+fn prose_paragraph_in_inline_code(paragraph: &[ProseLine]) -> bool {
+    paragraph
+        .iter()
+        .map(|line| line.text.chars().filter(|&ch| ch == '`').count())
+        .sum::<usize>()
+        % 2
+        == 1
+}
+
+fn prose_blank_is_soft(paragraph: &[ProseLine], next: Option<&str>) -> bool {
+    let Some(next) = next else {
+        return false;
+    };
+    if paragraph.is_empty() || is_structural_prose_line(next) || fence_marker(next).is_some() {
+        return false;
+    }
+    if next.starts_with(char::is_whitespace) {
+        return true;
+    }
+    let next_trimmed = next.trim_start();
+    if next_trimmed.starts_with(is_tight_punctuation) {
+        return true;
+    }
+    if paragraph
+        .last()
+        .is_some_and(|line| line.text.ends_with(char::is_whitespace))
+    {
+        return true;
+    }
+    prose_paragraph_in_inline_code(paragraph)
+}
+
+fn prose_needs_separator(
+    previous: char,
+    next: char,
+    inside_inline_code: bool,
+    next_line_leading_whitespace: bool,
+) -> bool {
+    if is_tight_punctuation(next) || matches!(previous, '(' | '[' | '{') {
+        return false;
+    }
+    if inside_inline_code {
+        if previous == '`' || next == '`' {
+            return false;
+        }
+        let wordish = |ch: char| ch.is_alphanumeric() || ch == '_';
+        if wordish(previous) && wordish(next) && !next_line_leading_whitespace {
+            return false;
+        }
+    }
+    true
 }
 
 fn trim_mapped_line(
@@ -1652,13 +1727,20 @@ fn flush_prose_paragraph(
     let mut joined = String::new();
     let mut map = Vec::new();
     let mut previous_break = 0usize;
+    let mut backticks = 0usize;
     for (index, line) in lines.into_iter().enumerate() {
         let break_after = line.break_after;
+        let leading_whitespace = line.leading_whitespace;
         let (text, line_map) = trim_mapped_line(line.text, line.map, index > 0, index + 1 < count);
         if index > 0 && !joined.is_empty() && !text.is_empty() {
-            joined.push(' ');
-            map.push(Some(previous_break));
+            let previous = joined.chars().last().expect("nonempty joined prose");
+            let next = text.chars().next().expect("nonempty trimmed prose line");
+            if prose_needs_separator(previous, next, backticks % 2 == 1, leading_whitespace) {
+                joined.push(' ');
+                map.push(Some(previous_break));
+            }
         }
+        backticks += text.chars().filter(|&ch| ch == '`').count();
         joined.push_str(&text);
         map.extend(line_map);
         previous_break = break_after;
@@ -1667,10 +1749,13 @@ fn flush_prose_paragraph(
 }
 
 fn reflow_prose_lines(text: &str, base: usize) -> Vec<(String, Vec<Option<usize>>)> {
+    let lines = source_lines(text);
     let mut out = Vec::new();
     let mut paragraph: Vec<ProseLine> = Vec::new();
     let mut fence: Option<(char, usize)> = None;
-    for (offset, raw_line) in source_lines(text) {
+    let mut index = 0usize;
+    while index < lines.len() {
+        let (offset, raw_line) = lines[index];
         let (cleaned, map) = clean_mapped(raw_line, base + offset);
         let break_after = base + offset + raw_line.chars().count();
         if let Some(marker) = fence {
@@ -1678,24 +1763,43 @@ fn reflow_prose_lines(text: &str, base: usize) -> Vec<(String, Vec<Option<usize>
                 fence = None;
             }
             out.push((cleaned, map));
+            index += 1;
             continue;
         }
         if let Some(marker) = fence_marker(raw_line) {
             flush_prose_paragraph(&mut out, &mut paragraph);
             fence = Some(marker);
             out.push((cleaned, map));
+            index += 1;
+            continue;
+        }
+        if raw_line.trim().is_empty() {
+            let start = index;
+            while index < lines.len() && lines[index].1.trim().is_empty() {
+                index += 1;
+            }
+            let next = lines.get(index).map(|(_, line)| *line);
+            if !prose_blank_is_soft(&paragraph, next) {
+                flush_prose_paragraph(&mut out, &mut paragraph);
+                for (offset, line) in &lines[start..index] {
+                    out.push(clean_mapped(line, base + offset));
+                }
+            }
             continue;
         }
         if is_structural_prose_line(raw_line) {
             flush_prose_paragraph(&mut out, &mut paragraph);
             out.push((cleaned, map));
+            index += 1;
             continue;
         }
         paragraph.push(ProseLine {
+            leading_whitespace: raw_line.starts_with(char::is_whitespace),
             text: cleaned,
             map,
             break_after,
         });
+        index += 1;
     }
     flush_prose_paragraph(&mut out, &mut paragraph);
     out
@@ -4827,6 +4931,64 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(tail, ["$ echo one", "  echo two", "code one", "code two"]);
+    }
+
+    #[test]
+    fn prose_reflow_joins_token_fragmented_blank_lines() {
+        use crate::detail_settings::SectionKind;
+        let source = "Let\n\n me remove\n\n the unused `\nemit_position_estimate\n` function and\n\n clean up\n the `suppress_next\n_raw_blank`\n references\n since they're\n\n no longer\n used meaningfully\n.\n\nLet me do\n\n this carefully:";
+        let mut body = Body {
+            lines: Vec::new(),
+            maps: Vec::new(),
+            reveal: None,
+            focused_section: None,
+            sections: Vec::new(),
+            current_block: 12,
+            current_section_kind: Some(SectionKind::Thinking),
+        };
+        body.block(&document::BlockKind::Text(source.to_owned()), 12);
+        let texts: Vec<String> = body.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            [
+                "Let me remove the unused `emit_position_estimate` function and clean up the `suppress_next_raw_blank` references since they're no longer used meaningfully.",
+                "",
+                "Let me do this carefully:",
+            ]
+        );
+
+        let source_offset = |needle: &str| {
+            let byte = source.find(needle).unwrap();
+            source[..byte].chars().count()
+        };
+        let first_line = body.lines[0].to_string();
+        let token = "emit_position_estimate";
+        let token_char = first_line[..first_line.find(token).unwrap()]
+            .chars()
+            .count();
+        assert_eq!(body.maps[0].source[token_char], Some(source_offset(token)));
+        let period_char = first_line[..first_line.find("meaningfully.").unwrap()]
+            .chars()
+            .count()
+            + "meaningfully".chars().count();
+        assert_eq!(
+            body.maps[0].source[period_char],
+            Some(source_offset(".\n\nLet"))
+        );
+
+        let second = "Wait\n\n, that\n\n will\n\n change\n\n ALL\n\n `\nprevious_raw_blank\n =\n False`\n\n to\n `\nTrue`\n,\n\n including\n the one\n\n after the\n blank\n line check\n block.\n\nLet\n\n me check\n what\n\n happened\n.";
+        body.lines.clear();
+        body.maps.clear();
+        body.block(&document::BlockKind::Text(second.to_owned()), 13);
+        let second_texts: Vec<String> = body.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            second_texts,
+            [
+                "Wait, that will change ALL `previous_raw_blank = False` to `True`, including the one after the blank line check block.",
+                "",
+                "Let me check what happened.",
+            ]
+        );
     }
 
     #[test]
