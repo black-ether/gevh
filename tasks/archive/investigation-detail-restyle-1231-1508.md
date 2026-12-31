@@ -47,3 +47,18 @@ Prototype elements map to Detail (`src/ui.rs:draw_detail_content`, `src/executio
 - Pre-existing untracked `bash.exe.stackdump` left untouched.
 
 ## Original prompt
+follow Flowork.
+restyle the Detail tab to match this prototype script
+C:\Users\ncode\scripts\gev-docs\gev_transcript (12) - Copy.py
+ run --demo to see the target look: green Turn/Round headers with white text, U+F007/U+F475/U+F4BE role glyphs, pink tool labels,light-blue commands on dark-gray blocks, yellow user text,metric accents, italic-gray durations).
+
+Phase 1 — gap investigation, compact, no code: compare the
+script's styling rules against draw_detail_content and the
+detail data model at this tip. Produce a short gap table:
+each prototype element, whether Detail's structured data
+already carries it, and what rendering change it needs. Flag
+anything the prototype does that Detail cannot express, and
+anything Detail shows that the prototype drops (search,
+selection, detail-settings sections must keep working). Do
+not port the script's regex line classification or embed
+Python; gevh renders from structured data.
