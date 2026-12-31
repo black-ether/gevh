@@ -374,6 +374,49 @@ impl BrickWeight {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum BorderStyle {
+    #[default]
+    Vintage,
+    Modern,
+}
+
+impl BorderStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vintage => "vintage",
+            Self::Modern => "modern",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "vintage" => Some(Self::Vintage),
+            "modern" => Some(Self::Modern),
+            _ => None,
+        }
+    }
+}
+
+/// Parses a `#rrggbb` color value. Malformed values return `None`.
+pub(crate) fn parse_hex_color(value: &str) -> Option<Color> {
+    let digits = value.trim().strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&digits[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&digits[4..6], 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+pub(crate) fn format_hex_color(color: Color) -> Option<String> {
+    let Color::Rgb(r, g, b) = color else {
+        return None;
+    };
+    Some(format!("#{r:02x}{g:02x}{b:02x}"))
+}
+
 pub fn preferences_path() -> Option<std::path::PathBuf> {
     crate::app_data::application_data_paths()
         .ok()
@@ -385,4 +428,38 @@ pub fn save_preferences(path: &std::path::Path, settings: &str) -> std::io::Resu
     let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
     std::fs::write(&temporary, settings)?;
     std::fs::rename(temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn border_style_parse_and_fallback() {
+        assert_eq!(BorderStyle::default(), BorderStyle::Vintage);
+        assert_eq!(BorderStyle::parse("vintage"), Some(BorderStyle::Vintage));
+        assert_eq!(BorderStyle::parse(" modern "), Some(BorderStyle::Modern));
+        for invalid in ["", "Modern", "fancy", "plain", "0"] {
+            assert_eq!(BorderStyle::parse(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn border_hex_color_parse_and_fallback() {
+        assert_eq!(
+            parse_hex_color("#1a2B3c"),
+            Some(Color::Rgb(0x1a, 0x2b, 0x3c))
+        );
+        assert_eq!(parse_hex_color(" #FF8000 "), Some(Color::Rgb(255, 128, 0)));
+        assert_eq!(
+            format_hex_color(Color::Rgb(1, 171, 255)).as_deref(),
+            Some("#01abff")
+        );
+        for invalid in [
+            "", "#fff", "#1234567", "123456", "#gg0000", "#+10000", "red",
+        ] {
+            assert_eq!(parse_hex_color(invalid), None, "{invalid}");
+        }
+        assert_eq!(format_hex_color(Color::Red), None);
+    }
 }

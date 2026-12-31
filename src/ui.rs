@@ -2966,15 +2966,24 @@ fn draw_pane(
         term_bg
     };
     let light_pane = is_light(pane_bg);
-    let border_fg = match (light_pane, focused) {
+    let palette_border_fg = match (light_pane, focused) {
         (true, true) => Color::Rgb(40, 46, 62),
         (true, false) => Color::Rgb(112, 119, 134),
         (false, true) => palette.border,
         (false, false) => palette.raised,
     };
+    let border_fg = if focused {
+        app.border_focused_color.unwrap_or(palette_border_fg)
+    } else {
+        app.border_unfocused_color.unwrap_or(palette_border_fg)
+    };
+    let border_type = match app.border_style {
+        crate::appearance::BorderStyle::Vintage => BorderType::Rounded,
+        crate::appearance::BorderStyle::Modern => BorderType::Plain,
+    };
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(border_type)
         .border_style(Style::new().fg(border_fg))
         .style(Style::new().bg(pane_bg));
     let inner = block.inner(area);
@@ -3123,7 +3132,7 @@ fn draw_pane(
                         .bg(palette.border)
                         .add_modifier(Modifier::BOLD)
                 } else if light_pane {
-                    Style::new().fg(border_fg)
+                    Style::new().fg(palette_border_fg)
                 } else if focused {
                     Style::new().fg(Color::Rgb(150, 158, 178))
                 } else {
@@ -3238,7 +3247,7 @@ fn draw_pane(
                     .bold()
                     .underlined();
                 let inactive = Style::new().fg(if light_pane {
-                    border_fg
+                    palette_border_fg
                 } else {
                     palette.border
                 });
@@ -7894,5 +7903,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn border_styles_select_glyphs_and_color_overrides() {
+        use crate::appearance::BorderStyle;
+
+        let mut app = App::new();
+        app.apply_built_in_layout(1);
+        let palette = app.theme.palette();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        let corners = |app: &mut App,
+                       terminal: &mut Terminal<TestBackend>|
+         -> (char, char, Color, Color) {
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let focused_id = app.win.layout.focus();
+            let panes = app.hits.pane_rects.clone();
+            assert_eq!(panes.len(), 2, "expected a split workspace");
+            let focused = panes.iter().find(|(id, _)| *id == focused_id).unwrap().1;
+            let unfocused = panes.iter().find(|(id, _)| *id != focused_id).unwrap().1;
+            let buffer = terminal.backend().buffer();
+            let corner =
+                |rect: Rect| -> char { buffer[(rect.x, rect.y)].symbol().chars().next().unwrap() };
+            (
+                corner(focused),
+                corner(unfocused),
+                buffer[(focused.x, focused.y)].fg,
+                buffer[(unfocused.x, unfocused.y)].fg,
+            )
+        };
+
+        let (focused_corner, unfocused_corner, focused_fg, unfocused_fg) =
+            corners(&mut app, &mut terminal);
+        assert_eq!(focused_corner, '╭');
+        assert_eq!(unfocused_corner, '╭');
+        assert_eq!(focused_fg, palette.border);
+        assert_eq!(unfocused_fg, palette.raised);
+        assert_ne!(focused_fg, unfocused_fg);
+
+        app.border_style = BorderStyle::Modern;
+        let (focused_corner, unfocused_corner, _, _) = corners(&mut app, &mut terminal);
+        assert_eq!(focused_corner, '┌');
+        assert_eq!(unfocused_corner, '┌');
+
+        let focused_color = Color::Rgb(1, 2, 3);
+        let unfocused_color = Color::Rgb(4, 5, 6);
+        for style in [BorderStyle::Vintage, BorderStyle::Modern] {
+            app.border_style = style;
+            app.border_focused_color = Some(focused_color);
+            app.border_unfocused_color = Some(unfocused_color);
+            let (_, _, focused_fg, unfocused_fg) = corners(&mut app, &mut terminal);
+            assert_eq!(focused_fg, focused_color);
+            assert_eq!(unfocused_fg, unfocused_color);
+        }
+
+        app.border_style = BorderStyle::Vintage;
+        app.border_focused_color = None;
+        app.border_unfocused_color = None;
+        app.session_colors.background = crate::appearance::ColorChoice::White;
+        let wall = app.win.layout.focus();
+        let detail = app
+            .hits
+            .pane_rects
+            .iter()
+            .find(|(id, _)| *id != wall)
+            .unwrap()
+            .0;
+        let (_, _, focused_fg, _) = corners(&mut app, &mut terminal);
+        assert_eq!(focused_fg, Color::Rgb(40, 46, 62));
+        app.win.layout.set_focus(detail);
+        let (_, _, focused_fg, unfocused_fg) = corners(&mut app, &mut terminal);
+        assert_eq!(focused_fg, palette.border);
+        assert_eq!(unfocused_fg, Color::Rgb(112, 119, 134));
+        app.border_focused_color = Some(focused_color);
+        app.border_unfocused_color = Some(unfocused_color);
+        let (_, _, focused_fg, unfocused_fg) = corners(&mut app, &mut terminal);
+        assert_eq!(focused_fg, focused_color);
+        assert_eq!(unfocused_fg, unfocused_color);
     }
 }

@@ -1199,6 +1199,8 @@ impl App {
     }
 
     pub fn appearance_preferences(&self) -> String {
+        use std::fmt::Write as _;
+
         let colors = &self.session_colors;
         // Brick sizes are saved for the workspace, so they come from the view the user
         // was last working in; restoring them seeds every view.
@@ -1209,15 +1211,27 @@ impl App {
             self.win.views.get(id).state(WallMode::Context).size
         });
         let mut output = format!(
-            "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
+            "top={}\nbottom={}\ntimeline={}\nhints={}\ntheme={}\nweight={}\nborder_style={}\nbackground={}\ninput={}\noutput={}\nrequest={}\nanswer={}\nselection={}\nexecution_size={}\ncontext_size={}\ncolor_profile={:?}\nduration_thresholds_ms={:?}\nmonitor_gev={}\nmonitor_codex={}\nrecord_input={}\nrecord_output={}\n",
             self.show_top_bar, self.show_bottom_bar, self.show_timeline, self.show_shortcut_hints,
-            self.theme.label(), self.brick_weight.label(),
+            self.theme.label(), self.brick_weight.label(), self.border_style.label(),
             colors.background.label(), colors.input.label(), colors.output.label(),
             colors.request.label(), colors.answer.label(), colors.selection.label(),
             execution.label(), context.label(), colors.profile, colors.thresholds.0,
             self.monitor_gev, self.monitor_codex,
             self.record_terminal_input, self.record_terminal_output,
         );
+        if let Some(value) = self
+            .border_focused_color
+            .and_then(crate::appearance::format_hex_color)
+        {
+            let _ = writeln!(output, "border_focused_color={value}");
+        }
+        if let Some(value) = self
+            .border_unfocused_color
+            .and_then(crate::appearance::format_hex_color)
+        {
+            let _ = writeln!(output, "border_unfocused_color={value}");
+        }
         self.detail_settings.append_preferences(&mut output);
         self.notepad_settings.append_preferences(&mut output);
         output
@@ -1319,6 +1333,19 @@ impl App {
                     }
                     continue;
                 }
+                "border_style" => {
+                    self.border_style =
+                        crate::appearance::BorderStyle::parse(value).unwrap_or_default();
+                    continue;
+                }
+                "border_focused_color" => {
+                    self.border_focused_color = crate::appearance::parse_hex_color(value);
+                    continue;
+                }
+                "border_unfocused_color" => {
+                    self.border_unfocused_color = crate::appearance::parse_hex_color(value);
+                    continue;
+                }
                 "background" => (&mut colors.background, ColorChoice::BACKGROUNDS),
                 "input" => (&mut colors.input, ColorChoice::BRICKS),
                 "output" => (&mut colors.output, ColorChoice::BRICKS),
@@ -1338,6 +1365,50 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_preferences_parse_fallback_and_round_trip() {
+        use crate::appearance::BorderStyle;
+        use ratatui::style::Color;
+
+        let mut app = App::new();
+        assert_eq!(app.border_style, BorderStyle::Vintage);
+        assert_eq!(app.border_focused_color, None);
+        assert_eq!(app.border_unfocused_color, None);
+
+        app.restore_appearance(
+            "border_style=modern\nborder_focused_color=#112233\nborder_unfocused_color=#aAbBcC\n",
+        );
+        assert_eq!(app.border_style, BorderStyle::Modern);
+        assert_eq!(app.border_focused_color, Some(Color::Rgb(0x11, 0x22, 0x33)));
+        assert_eq!(
+            app.border_unfocused_color,
+            Some(Color::Rgb(0xaa, 0xbb, 0xcc))
+        );
+        let prefs = app.appearance_preferences();
+        assert!(prefs.contains("border_style=modern\n"), "{prefs}");
+        assert!(prefs.contains("border_focused_color=#112233\n"), "{prefs}");
+        assert!(
+            prefs.contains("border_unfocused_color=#aabbcc\n"),
+            "{prefs}"
+        );
+        let mut restored = App::new();
+        restored.restore_appearance(&prefs);
+        assert_eq!(restored.border_style, BorderStyle::Modern);
+        assert_eq!(restored.border_focused_color, app.border_focused_color);
+        assert_eq!(restored.border_unfocused_color, app.border_unfocused_color);
+
+        app.restore_appearance(
+            "border_style=bogus\nborder_focused_color=nope\nborder_unfocused_color=#fff\n",
+        );
+        assert_eq!(app.border_style, BorderStyle::Vintage);
+        assert_eq!(app.border_focused_color, None);
+        assert_eq!(app.border_unfocused_color, None);
+        let defaults = app.appearance_preferences();
+        assert!(defaults.contains("border_style=vintage\n"), "{defaults}");
+        assert!(!defaults.contains("border_focused_color"), "{defaults}");
+        assert!(!defaults.contains("border_unfocused_color"), "{defaults}");
+    }
 
     #[test]
     fn shell_config_field_round_trips_delimiters_and_arguments() {
