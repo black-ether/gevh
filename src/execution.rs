@@ -723,6 +723,19 @@ pub(crate) fn detail_reveal_key(
 
 /// Borrowed inputs shared by all bounded Flow document preparations in one
 /// draw. It never owns or clones the session snapshot.
+///
+/// Live Detail auto-unfold of the current section (Fold/Hide included,
+/// nothing stored; live off restores configured presentation exactly).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoReveal {
+    Off,
+    /// Genuinely live session: current is the last section.
+    Current,
+    /// Recorded playback: current is the section at this reveal frontier
+    /// (1-based record line last delivered).
+    Frontier(usize),
+}
+
 pub(crate) struct FlowContext<'a> {
     pub(crate) session: &'a Session,
     pub(crate) session_key: &'a str,
@@ -734,10 +747,11 @@ pub(crate) struct FlowContext<'a> {
     pub(crate) palette: &'a Palette,
     pub(crate) player: Option<&'a crate::session::playback::Playback>,
     pub(crate) rate: u32,
-    /// Live Detail: temporarily unfold the current section of this place
-    /// even when its kind is configured Fold/Hide. `None` outside live mode,
-    /// so configured presentation applies exactly as stored.
+    /// Live Detail: temporarily unfold the current section of this place.
+    /// `Off` outside live mode, so configured presentation applies exactly
+    /// as stored.
     pub(crate) auto_reveal_place: Option<FlowPlace>,
+    pub(crate) auto_reveal: AutoReveal,
 }
 
 impl FlowContext<'_> {
@@ -1034,11 +1048,16 @@ impl FlowCache {
             };
             document.push_metadata_section("Metadata", key, !expanded, &lines);
         }
-        if input.auto_reveal_place.as_ref() == Some(place) {
+        if input.auto_reveal != AutoReveal::Off && input.auto_reveal_place.as_ref() == Some(place) {
+            let frontier = match input.auto_reveal {
+                AutoReveal::Frontier(line) => Some(line),
+                _ => None,
+            };
             document.apply_detail_settings_with_auto_reveal(
                 input.settings,
                 input.expansion,
                 input.reveals,
+                frontier,
             );
         } else {
             document.apply_detail_settings_with_reveals(
@@ -3087,7 +3106,7 @@ pub(crate) type SectionDisclosure<'a> = (
     &'a BTreeMap<String, bool>,
     &'a BTreeSet<String>,
     Option<&'a str>,
-    bool,
+    AutoReveal,
 );
 
 fn apply_section_disclosure(
@@ -3095,8 +3114,17 @@ fn apply_section_disclosure(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) {
-    if sections.3 {
-        document.apply_detail_settings_with_auto_reveal(settings, sections.0, sections.1);
+    if sections.3 != AutoReveal::Off {
+        let frontier = match sections.3 {
+            AutoReveal::Frontier(line) => Some(line),
+            _ => None,
+        };
+        document.apply_detail_settings_with_auto_reveal(
+            settings,
+            sections.0,
+            sections.1,
+            frontier,
+        );
     } else {
         document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
     }
@@ -3117,7 +3145,7 @@ pub(crate) fn playback_detail(
         palette,
         player,
         rate,
-        (&expansion, &reveals, None, false),
+        (&expansion, &reveals, None, AutoReveal::Off),
     );
     (detail.lines, detail.pending)
 }
@@ -4650,7 +4678,7 @@ mod tests {
             None,
             0,
             &settings,
-            (&expansion, &reveals, None, false),
+            (&expansion, &reveals, None, AutoReveal::Off),
         );
         assert_eq!(headers.len(), 2);
         assert!(headers[0].parts.iter().any(|part| {

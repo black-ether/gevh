@@ -492,23 +492,34 @@ impl Document {
         expansion: &BTreeMap<String, bool>,
         reveals: &BTreeSet<String>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, reveals, false, false);
+        self.apply_detail_settings_mode(settings, expansion, reveals, false, None);
     }
 
-    /// Apply settings while temporarily revealing the current section — the
-    /// last non-Metadata section and its ancestors — even when its kind is
-    /// configured Fold or Hide. Used by live Detail so the newest text is
-    /// visible as it arrives; nothing is stored, so turning live off
-    /// restores the configured presentation exactly. A section the user
-    /// folded manually (explicit expansion override) is respected and
-    /// blocks the auto-reveal for its whole chain.
+    /// Apply settings while temporarily revealing the current section and
+    /// its ancestors, even when its kind is configured Fold or Hide. Used
+    /// by live Detail so the newest text is visible as it arrives; nothing
+    /// is stored, so turning live off restores the configured presentation
+    /// exactly. A section the user folded manually (explicit expansion
+    /// override) is respected and blocks the auto-reveal for its chain.
+    ///
+    /// `frontier_record` is `None` for a genuinely live session (current =
+    /// last non-Metadata section) and `Some(line)` during recorded
+    /// playback (current = last section whose content the reveal frontier
+    /// has reached, by 1-based record line).
     pub(crate) fn apply_detail_settings_with_auto_reveal(
         &mut self,
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
         reveals: &BTreeSet<String>,
+        frontier_record: Option<usize>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, reveals, false, true);
+        self.apply_detail_settings_mode(
+            settings,
+            expansion,
+            reveals,
+            false,
+            Some(frontier_record),
+        );
     }
 
     /// Apply settings while retaining folded subtrees in the block stream.
@@ -518,7 +529,7 @@ impl Document {
         settings: &DetailSettings,
         expansion: &BTreeMap<String, bool>,
     ) {
-        self.apply_detail_settings_mode(settings, expansion, &BTreeSet::new(), true, false);
+        self.apply_detail_settings_mode(settings, expansion, &BTreeSet::new(), true, None);
     }
 
     fn apply_detail_settings_mode(
@@ -527,7 +538,7 @@ impl Document {
         expansion: &BTreeMap<String, bool>,
         reveals: &BTreeSet<String>,
         preserve_fold: bool,
-        auto_reveal_current: bool,
+        auto_reveal: Option<Option<usize>>,
     ) {
         let old = std::mem::take(&mut self.blocks);
         let mut filtered = Vec::with_capacity(old.len());
@@ -573,21 +584,52 @@ impl Document {
         }
 
         let merged_reveals;
-        let reveals = if auto_reveal_current {
+        let reveals = if let Some(frontier) = auto_reveal {
             let mut chain: Vec<String> = Vec::new();
-            let mut depth = u8::MAX;
-            for block in filtered.iter().rev() {
-                if !matches!(block.kind, BlockKind::Section(_))
-                    || block.section_key.is_empty()
-                    || block.section_kind == Some(SectionKind::Metadata)
-                    || block.section_depth >= depth
-                {
-                    continue;
+            match frontier {
+                None => {
+                    let mut depth = u8::MAX;
+                    for block in filtered.iter().rev() {
+                        if !matches!(block.kind, BlockKind::Section(_))
+                            || block.section_key.is_empty()
+                            || block.section_kind == Some(SectionKind::Metadata)
+                            || block.section_depth >= depth
+                        {
+                            continue;
+                        }
+                        depth = block.section_depth;
+                        chain.push(block.section_key.clone());
+                        if depth <= 1 {
+                            break;
+                        }
+                    }
                 }
-                depth = block.section_depth;
-                chain.push(block.section_key.clone());
-                if depth <= 1 {
-                    break;
+                Some(frontier) => {
+                    let mut stack: Vec<(u8, String)> = Vec::new();
+                    for block in &filtered {
+                        if matches!(block.kind, BlockKind::Section(_)) {
+                            if block.section_kind == Some(SectionKind::Metadata) {
+                                stack.clear();
+                                continue;
+                            }
+                            while stack
+                                .last()
+                                .is_some_and(|(depth, _)| *depth >= block.section_depth)
+                            {
+                                stack.pop();
+                            }
+                            if !block.section_key.is_empty() {
+                                stack.push((block.section_depth, block.section_key.clone()));
+                            }
+                        }
+                        let reached = block
+                            .reveal
+                            .is_some_and(|spec| spec.record <= frontier)
+                            || block.gate.is_some_and(|gate| gate.record <= frontier);
+                        if reached && !stack.is_empty() {
+                            chain = stack.iter().map(|(_, key)| key.clone()).collect();
+                        }
+                    }
                 }
             }
             if chain.iter().any(|key| expansion.get(key) == Some(&false)) {

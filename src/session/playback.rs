@@ -349,6 +349,12 @@ impl Playback {
         }
     }
 
+    /// Records delivered so far; the last delivered record's 1-based line
+    /// is the reveal frontier (0 before playback starts).
+    pub fn delivered_records(&self) -> usize {
+        self.cursor
+    }
+
     pub fn age(&self, line: usize) -> Option<Duration> {
         if line <= self.revealed_through {
             return None;

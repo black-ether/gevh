@@ -5087,8 +5087,14 @@ fn draw_detail_content(
         .is_some_and(|view| view.viewport.metadata);
     // Live mode temporarily unfolds the current section (Fold/Hide
     // included); turning live off restores configured presentation.
-    let auto_reveal_current = app.detail_view(pane).is_some_and(|view| view.live)
-        && detail_record.is_some_and(|record| record.live().is_some());
+    let auto_reveal_current = if app.detail_view(pane).is_some_and(|view| view.live) {
+        match detail_record.and_then(|record| record.playback()) {
+            Some(player) => crate::execution::AutoReveal::Frontier(player.delivered_records()),
+            None => crate::execution::AutoReveal::Current,
+        }
+    } else {
+        crate::execution::AutoReveal::Off
+    };
     let is_round_target = imported.as_ref().is_some_and(|(s, _)| {
         !in_context
             && target_activity

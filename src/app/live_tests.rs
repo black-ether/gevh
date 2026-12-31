@@ -245,6 +245,45 @@ fn execution_and_context_views_track_their_own_projections_during_playback() {
     );
 }
 
+#[test]
+fn live_over_recording_auto_unfolds_frontier_hidden_section() {
+    use crate::detail_settings::{SectionKind, SectionState};
+    for flow in [false, true] {
+    let mut app = recording("codex.jsonl");
+    app.detail_settings.flow = flow;
+    let (_left, right) = two_panes(&mut app, Kind::Wall);
+    app.set_kind_in(right, Kind::Detail);
+    for kind in [
+        SectionKind::UserInput,
+        SectionKind::Thinking,
+        SectionKind::Tool,
+        SectionKind::ToolResult,
+        SectionKind::Progress,
+        SectionKind::FinalAnswer,
+    ] {
+        app.detail_settings.set_section(kind, SectionState::Hide);
+    }
+    app.toggle_live(right);
+    let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+    let t = Instant::now();
+    app.control_at(PlaybackAction::Toggle, t);
+    play_to(&mut app, t + Duration::from_secs(900));
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, right);
+    assert!(
+        screen.contains("Final Answer") && screen.contains("example"),
+        "frontier Final Answer section should auto-unfold in live mode: {screen}"
+    );
+    app.toggle_live(right);
+    frame(&mut app, &mut terminal);
+    let screen = body_text(&app, &terminal, right);
+    assert!(
+        !screen.contains("Final Answer"),
+        "live off restores Hide (flow={flow}): {screen}"
+    );
+    }
+}
+
 // Playback ingestion and passive rendering leave the unpinned Detail source and its
 // subject alone; Live reads the newest recorded activity whatever the wall inspects.
 #[test]

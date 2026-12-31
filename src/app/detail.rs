@@ -609,7 +609,7 @@ impl App {
             metadata: view.viewport.metadata,
             expansion: view.viewport.section_expansion().clone(),
             reveals: view.viewport.section_reveals().clone(),
-            auto_reveal_current: view.live && record.live().is_some(),
+            auto_reveal_current: view.live,
         })
     }
 
@@ -698,8 +698,19 @@ impl App {
             palette: &palette,
             player: record.playback(),
             rate: self.win.reveal_rate,
-            auto_reveal_place: (detail.live && record.live().is_some())
+            auto_reveal_place: detail
+                .live
                 .then(|| Self::flow_place_for_round(self.live_round_id(session).as_deref())),
+            auto_reveal: if detail.live {
+                match record.playback() {
+                    Some(player) => {
+                        crate::execution::AutoReveal::Frontier(player.delivered_records())
+                    }
+                    None => crate::execution::AutoReveal::Current,
+                }
+            } else {
+                crate::execution::AutoReveal::Off
+            },
         };
         let (start, end) = if end.key() < anchor.key() {
             (end, anchor)
@@ -1151,8 +1162,18 @@ impl App {
                 palette,
                 player,
                 rate: reveal_rate,
-                auto_reveal_place: (live && record.live().is_some())
+                auto_reveal_place: live
                     .then(|| Self::flow_place_for_round(live_round.as_deref())),
+                auto_reveal: if live {
+                    match record.playback() {
+                        Some(player) => {
+                            crate::execution::AutoReveal::Frontier(player.delivered_records())
+                        }
+                        None => crate::execution::AutoReveal::Current,
+                    }
+                } else {
+                    crate::execution::AutoReveal::Off
+                },
             };
             flow.cache.begin_prepare();
             let mut align_bottom = end;
