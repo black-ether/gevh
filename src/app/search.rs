@@ -276,7 +276,7 @@ fn scan_document(
     let blocks = &document.blocks;
     let mut visible = vec![true; blocks.len()];
     let mut run = reveal.map(|(player, rate)| {
-        crate::execution::RevealRun::new(session, player, rate)
+        crate::execution::RevealRun::new(session, player, rate, document)
     });
     let mut groups: Vec<(usize, RevealUnit, bool)> = Vec::new();
     let mut gates: Vec<(usize, usize, RevealUnit, usize)> = Vec::new();

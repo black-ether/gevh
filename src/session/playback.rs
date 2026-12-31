@@ -364,6 +364,18 @@ impl Playback {
         self.elapsed.checked_sub(record.at)
     }
 
+    /// Scheduled record offset in the complete capture, regardless of how much
+    /// of the prefix has been delivered so far.
+    pub(crate) fn record_time(&self, line: usize) -> Option<Duration> {
+        self.records.get(line.checked_sub(1)?).map(|record| record.at)
+    }
+
+    /// Whether a record is already complete because playback was seeked past it
+    /// or the full capture is finalized (not an active prefix).
+    pub(crate) fn revealed(&self, line: usize) -> bool {
+        line <= self.revealed_through || self.reader.is_none()
+    }
+
     /// Scheduled gap between `line` and the record immediately before it in
     /// the capture. Used to pace records timestamped only at completion.
     pub fn record_gap(&self, line: usize) -> Option<Duration> {

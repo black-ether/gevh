@@ -1147,74 +1147,226 @@ fn gev_request_span_paces_tool_call_arguments_in_activity_detail() {
         .filter(|line| !line.trim().is_empty())
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let mut after = false;
-    let mut later = 0u64;
+    let stamp = |ms: u64| format!("2026-12-26T09:30:{:02}.{:03}Z", ms / 1000, ms % 1000);
     for row in &mut rows {
-        if row["kind"] == "request_end" && row["request_id"] == 1 {
-            row["duration_ms"] = serde_json::json!(1200);
-            row["time_to_first_token_ms"] = serde_json::json!(200);
-            after = true;
-            continue;
-        }
-        if after {
-            row["ts"] = serde_json::json!(format!(
-                "2026-12-26T09:40:{:02}.{:03}Z",
-                later / 1000,
-                later % 1000
-            ));
-            later += 250;
-        }
+        let kind = row["kind"].as_str().unwrap_or("");
+        let request = row["request_id"].as_u64();
+        let ms = match (kind, request) {
+            ("session_start" | "metadata_update" | "turn_start", _) => 0,
+            ("request_start", Some(1)) => 1000,
+            ("request_end", Some(1)) => {
+                row["duration_ms"] = serde_json::json!(1200);
+                row["time_to_first_token_ms"] = serde_json::json!(200);
+                2200
+            }
+            ("native_invocation", Some(1)) => 2205,
+            ("execution_start", Some(1)) => 2210,
+            ("execution_end", Some(1)) => 2220,
+            ("native_result", Some(1)) => 2220,
+            ("native_batch", Some(1)) => 2220,
+            ("request_start", Some(2)) => 2300,
+            ("request_end", Some(2)) => {
+                row["duration_ms"] = serde_json::json!(400);
+                row["time_to_first_token_ms"] = serde_json::json!(100);
+                2400
+            }
+            ("turn_end" | "session_end", _) => 2500,
+            _ => continue,
+        };
+        row["ts"] = serde_json::json!(stamp(ms));
     }
     rows.push(serde_json::json!({
         "kind": "metadata_update",
         "session_id": "18f5000000000001",
         "title": "later",
-        "ts": "2026-12-26T09:50:00.000Z"
+        "ts": stamp(2600)
     }));
     let mut bytes = Vec::new();
     for row in &rows {
         bytes.extend(format!("{row}\n").into_bytes());
     }
     let reader = Ingestor::new("gev", Path::new(path)).unwrap();
-    let (mut p, session) = Playback::prepare("gev", reader, bytes);
-    let mut s = Some(session);
+    let (mut p, full) = Playback::prepare("gev", reader, bytes);
+    let mut s = Some(full.clone());
     let t = Instant::now();
     start(&mut p, &mut s, t);
-    p.advance(t + Duration::from_millis(500), &mut s);
     let palette = crate::appearance::Theme::default().palette();
-    let (tool_id, full, partial) = {
-        let snapshot = p.open().unwrap();
-        let tool = snapshot
-            .execution()
-            .find(|activity| activity.kind == Kind::Tool)
-            .expect("tool activity");
-        let tool_id = tool.id.clone();
-        let view = snapshot.semantic_activity(&tool_id).unwrap();
-        let full = crate::execution::playback_detail(snapshot, &view, &palette, None, 1)
-            .0
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        let partial = crate::execution::playback_detail(snapshot, &view, &palette, Some(&p), 1)
-            .0
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        (tool_id, full, partial)
-    };
-    assert!(full.contains("printf"), "{full}");
-    assert!(partial.contains("printf"), "{partial}");
-    assert_ne!(partial, full, "{partial}");
-    p.advance(t + Duration::from_millis(1200), &mut s);
-    let snapshot = p.open().unwrap();
-    let view = snapshot.semantic_activity(&tool_id).unwrap();
-    let done = crate::execution::playback_detail(snapshot, &view, &palette, Some(&p), 1)
-        .0
+    let tool = full
+        .execution()
+        .find(|activity| activity.kind == Kind::Tool)
+        .expect("tool activity");
+    let tool_id = tool.id.clone();
+
+    // Inside the request window the activity's tool-call arguments reveal over
+    // their share of the span (50% of 1000 ms after the 12/24 token split).
+    p.advance(t + Duration::from_millis(1450), &mut s);
+    let view = full.semantic_activity(&tool_id).unwrap();
+    let full_lines = crate::execution::playback_detail(&full, &view, &palette, None, 1).0;
+    let (partial_lines, pending) =
+        crate::execution::playback_detail(&full, &view, &palette, Some(&p), 1);
+    let full_text = full_lines
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    assert_eq!(done, full);
+    let partial = partial_lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(pending, "{partial}");
+    assert!(full_text.contains("printf"), "{full_text}");
+    assert!(partial.contains("printf"), "{partial}");
+    assert_ne!(partial, full_text, "{partial}");
+
+    // By request_end the arguments are complete and no longer pending.
+    p.advance(t + Duration::from_millis(2200), &mut s);
+    let snapshot = p.open().expect("prefix at request_end");
+    let view = snapshot.semantic_activity(&tool_id).unwrap();
+    let (done, pending) =
+        crate::execution::playback_detail(snapshot, &view, &palette, Some(&p), 1);
+    let stable = crate::execution::playback_detail(snapshot, &view, &palette, None, 1).0;
+    let done = done
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let stable = stable
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!pending, "{done}");
+    assert_eq!(done, stable);
+    assert!(done.contains("printf"), "{done}");
+}
+
+#[test]
+fn gev_request_text_stays_in_request_window_and_splits_thinking_share() {
+    let path = "tests/fixtures/gev/native/basic/events.jsonl";
+    let raw = std::fs::read_to_string(path).unwrap();
+    let mut rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let stamp = |ms: u64| format!("2026-12-26T09:30:{:02}.{:03}Z", ms / 1000, ms % 1000);
+    for row in &mut rows {
+        let kind = row["kind"].as_str().unwrap_or("");
+        let request = row["request_id"].as_u64();
+        let ms = match (kind, request) {
+            ("session_start" | "metadata_update" | "turn_start", _) => 0,
+            ("request_start", Some(1)) => 1000,
+            ("request_end", Some(1)) => {
+                row["duration_ms"] = serde_json::json!(1000);
+                row["time_to_first_token_ms"] = serde_json::json!(200);
+                row["usage"] = serde_json::json!({
+                    "prompt_tokens": 120,
+                    "completion_tokens": 100,
+                    "completion_tokens_details": {"reasoning_tokens": 60}
+                });
+                2000
+            }
+            ("native_invocation", Some(1)) => 2005,
+            ("execution_start", Some(1)) => 2010,
+            ("execution_end", Some(1)) => 2020,
+            ("native_result", Some(1)) => 2020,
+            ("native_batch", Some(1)) => 2020,
+            ("request_start", Some(2)) => 3000,
+            ("request_end", Some(2)) => {
+                row["duration_ms"] = serde_json::json!(400);
+                row["time_to_first_token_ms"] = serde_json::json!(100);
+                3400
+            }
+            ("turn_end" | "session_end", _) => 3500,
+            _ => continue,
+        };
+        row["ts"] = serde_json::json!(stamp(ms));
+    }
+    let mut bytes = Vec::new();
+    for row in &rows {
+        bytes.extend(format!("{row}\n").into_bytes());
+    }
+    let reader = Ingestor::new("gev", Path::new(path)).unwrap();
+    let (mut p, full) = Playback::prepare("gev", reader, bytes);
+    let mut s = Some(full.clone());
+    let t = Instant::now();
+    start(&mut p, &mut s, t);
+    let settings = crate::detail_settings::DetailSettings::default();
+    let expansion = std::collections::BTreeMap::new();
+    let reveals = std::collections::BTreeSet::new();
+    let render = |snapshot: &Session, p: &Playback| {
+        let round = snapshot.access().rounds().next().expect("round exists");
+        let palette = crate::appearance::Theme::default().palette();
+        let (_header, detail) = crate::execution::round_detail_with_header(
+            snapshot,
+            round,
+            &palette,
+            Some(p),
+            60,
+            &settings,
+            (&expansion, &reveals, None, crate::execution::AutoReveal::Off),
+        );
+        (
+            detail
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            detail.pending,
+        )
+    };
+    let thinking = "Check the fixture output with a simple command.";
+    let content = "Inspecting the fixture output.";
+
+    // Before request_start + ttft nothing from the request is visible yet.
+    p.advance(t + Duration::from_millis(1100), &mut s);
+    let (text, pending) = render(&full, &p);
+    assert!(pending, "{text}");
+    assert!(!text.contains("Check the"), "{text}");
+    assert!(!text.contains("Inspecting"), "{text}");
+    assert!(!text.contains("printf"), "{text}");
+
+    // At half of the request window (0.5 / 0.6 through thinking's token share).
+    p.advance(t + Duration::from_millis(1600), &mut s);
+    let (text, pending) = render(&full, &p);
+    assert!(pending, "{text}");
+    let visible = (1..=thinking.len())
+        .rev()
+        .find(|&len| text.contains(&thinking[..len]))
+        .unwrap_or(0);
+    assert!(
+        (37..=42).contains(&visible),
+        "thinking token share 0.6 should show ~83% of {thinking:?} at 50% of span, showed {visible}: {text}"
+    );
+    assert!(!text.contains(content), "{text}");
+    assert!(!text.contains("printf"), "{text}");
+
+    // Once the token share is consumed, thinking is complete and content runs next.
+    p.advance(t + Duration::from_millis(1700), &mut s);
+    let (text, pending) = render(&full, &p);
+    assert!(pending, "{text}");
+    assert!(text.contains(thinking), "{text}");
+    assert!(!text.contains(content), "{text}");
+    assert!(!text.contains("printf"), "{text}");
+
+    // At request_end, all request text sections are complete immediately.
+    p.advance(t + Duration::from_millis(2000), &mut s);
+    let snapshot = p.open().expect("prefix at request_end");
+    let (text, pending) = render(snapshot, &p);
+    assert!(!pending, "{text}");
+    assert!(text.contains(thinking), "{text}");
+    assert!(text.contains(content), "{text}");
+    assert!(text.contains("printf"), "{text}");
+
+    // During tool execution (native_invocation / execution_start), none of the
+    // request text is still revealing.
+    p.advance(t + Duration::from_millis(2010), &mut s);
+    let snapshot = p.open().expect("prefix during execution");
+    let (text, pending) = render(snapshot, &p);
+    assert!(!pending, "{text}");
+    assert!(text.contains(thinking), "{text}");
+    assert!(text.contains(content), "{text}");
+    assert!(text.contains("printf"), "{text}");
 }

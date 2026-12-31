@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 mod reveal;
-use reveal::{Reveal, Unit};
+use reveal::{Reveal, RevealSchedule, Unit};
 #[cfg(test)]
 pub(crate) const MAX_REVEAL_RECORD_LAG: usize = reveal::MAX_RECORD_LAG;
 
@@ -1485,10 +1485,13 @@ impl<'a> RevealRun<'a> {
         session: &'a Session,
         player: &'a crate::session::playback::Playback,
         rate: u32,
+        document: &document::Document,
     ) -> Self {
-        Self {
-            reveal: Reveal::new(player, rate, None, Some(session)),
-        }
+        let mut reveal = Reveal::new(player, rate, None, Some(session));
+        reveal.set_schedule(Some(RevealSchedule::for_document(
+            document, session, player, false,
+        )));
+        Self { reveal }
     }
 
     pub(crate) fn plan(
@@ -3277,10 +3280,18 @@ fn build_rendered_body<'a>(
     } else {
         Vec::new()
     };
+    let mut reveal_state = reveal.reveal();
+    if let (Some(state), Some(player), Some(session)) =
+        (&mut reveal_state, reveal.player, reveal.session)
+    {
+        state.set_schedule(Some(RevealSchedule::for_document(
+            document, session, player, true,
+        )));
+    }
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        reveal: reveal.reveal(),
+        reveal: reveal_state,
         focused_section: focused.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
