@@ -288,7 +288,7 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("▸ Result"), "{screen}");
-    assert!(screen.contains("▸ Thinking"), "{screen}");
+    assert!(screen.contains("▸ \u{f475} Thinking"), "{screen}");
     assert!(screen.contains("Steering"), "{screen}");
     assert!(!screen.contains("tool row 0"), "{screen}");
     assert!(!screen.contains("thinking row 0"), "{screen}");
@@ -301,7 +301,7 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     assert!(screen.contains("tool row 0"), "{screen}");
     assert!(!screen.contains("▸ Result"), "{screen}");
     assert!(screen.contains("▾ Result"), "{screen}");
-    assert!(screen.contains("▸ Thinking"), "{screen}");
+    assert!(screen.contains("▸ \u{f475} Thinking"), "{screen}");
     assert!(!screen.contains("thinking row 0"), "{screen}");
 
     // A second section expands independently.
@@ -310,8 +310,8 @@ fn grouped_detail_section_headers_toggle_independently_and_copy_expanded_content
     let screen = body_text(&app, &terminal, detail);
     assert!(screen.contains("tool row 0"), "{screen}");
     assert!(screen.contains("thinking row 0"), "{screen}");
-    assert!(!screen.contains("▸ Thinking"), "{screen}");
-    assert!(screen.contains("▾ Thinking"), "{screen}");
+    assert!(!screen.contains("▸ \u{f475} Thinking"), "{screen}");
+    assert!(screen.contains("▾ \u{f475} Thinking"), "{screen}");
 
     // Collapsing the first section leaves the second expanded.
     click_section(&mut app, detail, "Result");
@@ -1065,7 +1065,7 @@ fn late_command_evidence_merges_action_without_duplicate_brick_or_selection_loss
             total % 1000
         )
     };
-    let rows = vec![
+    let rows = [
         json!({
             "timestamp": stamp(1000),
             "type": "response_item",

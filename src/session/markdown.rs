@@ -1140,6 +1140,18 @@ fn write_block(out: &mut String, kind: &BlockKind) {
         BlockKind::Summary(parts) => {
             let text = parts
                 .iter()
+                .filter(|part| {
+                    !matches!(
+                        part.field,
+                        document::SummaryField::SessionTitle
+                            | document::SummaryField::SessionRule
+                            | document::SummaryField::SessionBadge
+                            | document::SummaryField::SessionStarted
+                            | document::SummaryField::SessionDuration
+                            | document::SummaryField::SessionModel
+                            | document::SummaryField::SessionTokens
+                    )
+                })
                 .map(|part| part.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" · ");

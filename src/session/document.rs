@@ -17,7 +17,7 @@ use super::semantic::{
     self, is_config_text, is_injected_text, message_category, message_text, Category, Command,
     Content, Data, Generic, Message, Model, Operation, Part, Role, SemanticActivity, Tool,
 };
-use super::{ConsumptionAttribution, Evidence, Kind, Link, Occurrence, Session};
+use super::{ConsumptionAttribution, Evidence, Kind, Link, Occurrence, Session, SessionTitle};
 use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -155,12 +155,26 @@ pub(crate) enum SummaryField {
     /// Exceptional response states stay visible even when routine response
     /// status display is disabled.
     ResponseStatusExceptional,
+    SessionTitle,
+    SessionRule,
+    SessionBadge,
+    SessionStarted,
+    SessionDuration,
+    SessionModel,
+    SessionTokens,
 }
 
 #[derive(Clone)]
 pub(crate) struct SummaryPart {
     pub field: SummaryField,
     pub text: String,
+}
+
+/// One structured fixed header line, preserving the semantic field of each
+/// `SummaryPart` for presentation.
+#[derive(Clone)]
+pub(crate) struct SummaryHeaderLine {
+    pub(crate) parts: Vec<SummaryPart>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -512,6 +526,13 @@ impl Document {
                         SummaryField::TokenUsage => settings.summary_tokens,
                         SummaryField::ResponseStatus => settings.summary_response_status,
                         SummaryField::ResponseStatusExceptional => true,
+                        SummaryField::SessionTitle
+                        | SummaryField::SessionRule
+                        | SummaryField::SessionBadge
+                        | SummaryField::SessionStarted
+                        | SummaryField::SessionDuration
+                        | SummaryField::SessionModel
+                        | SummaryField::SessionTokens => true,
                     });
                     if parts.is_empty() {
                         continue;
@@ -1501,6 +1522,7 @@ fn push_message_block_compact(
     document.append(extra);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_message_block(
     document: &mut Document,
     message: &Message<'_>,
@@ -2492,7 +2514,7 @@ fn render_operation(
             super::operations::OperationKind::Unsupported => SectionKind::NativeExpression,
         }
     };
-    document.push_subsection(&title, Some(section_kind), false, None);
+    document.push_subsection(title, Some(section_kind), false, None);
     if operation.is_parsed_only()
         && operation.kind() != super::operations::OperationKind::Approval
         && operation.kind() != super::operations::OperationKind::Unsupported
@@ -4313,9 +4335,96 @@ fn render_supplementary_activity(
 /// when no round is selected. Supplementary evidence stays available through a
 /// configurable folded section; ownership and the supplementary collection are
 /// unchanged.
-pub(crate) fn session_overview(session: &Session) -> Document {
+fn session_title_text(session: &Session) -> Option<String> {
     let info = session.access().info();
+    let resolved = info
+        .metadata
+        .title
+        .resolved(session.title_fallback.as_deref());
+    match resolved {
+        SessionTitle::Established(title) if !title.trim().is_empty() => {
+            Some(title.trim().to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn session_model_names(session: &Session) -> Vec<String> {
+    let access = session.access();
+    let mut models = Vec::new();
+    for activity in access.activities() {
+        let Some(name) = activity.model_name() else {
+            continue;
+        };
+        let name = name.trim();
+        if !name.is_empty() && !models.iter().any(|model| model == name) {
+            models.push(name.to_owned());
+        }
+    }
+    models
+}
+
+pub(crate) fn session_overview(session: &Session) -> Document {
+    let access = session.access();
+    let info = access.info();
     let mut document = Document::new();
+    if let Some(title) = session_title_text(session) {
+        document.push(
+            BlockKind::Summary(vec![SummaryPart {
+                field: SummaryField::SessionTitle,
+                text: title,
+            }]),
+            None,
+        );
+    }
+    document.push(
+        BlockKind::Summary(vec![SummaryPart {
+            field: SummaryField::SessionRule,
+            text: "─".repeat(64),
+        }]),
+        None,
+    );
+    let harness = info
+        .source
+        .split_once(':')
+        .map_or(info.source, |(adapter, _)| adapter);
+    if !harness.is_empty() {
+        let id = info.session_id.or(info.thread_id);
+        let badge = id.map_or_else(
+            || format!("{harness} · Session"),
+            |id| format!("{harness} · Session {id}"),
+        );
+        document.push(
+            BlockKind::Summary(vec![SummaryPart {
+                field: SummaryField::SessionBadge,
+                text: badge,
+            }]),
+            None,
+        );
+    }
+    if let Some(span) = session.recorded_span() {
+        let mut parts = vec![SummaryPart {
+            field: SummaryField::SessionStarted,
+            text: format!("Started {}", crate::session::recorded_start_label(span.start)),
+        }];
+        if let Some(duration) = crate::session::recorded_duration_label(span) {
+            parts.push(SummaryPart {
+                field: SummaryField::SessionDuration,
+                text: format!("Duration {duration}"),
+            });
+        }
+        document.push(BlockKind::Summary(parts), None);
+    }
+    let models = session_model_names(session);
+    if !models.is_empty() {
+        document.push(
+            BlockKind::Summary(vec![SummaryPart {
+                field: SummaryField::SessionModel,
+                text: models.join(" · "),
+            }]),
+            None,
+        );
+    }
     fn counted(count: usize, singular: &str, plural: &str) -> String {
         format!("{count} {}", if count == 1 { singular } else { plural })
     }
@@ -4332,6 +4441,16 @@ pub(crate) fn session_overview(session: &Session) -> Document {
         )
     };
     document.metrics(overview, None);
+    let usage = access.usage_summary();
+    if usage.is_available() {
+        document.push(
+            BlockKind::Summary(vec![SummaryPart {
+                field: SummaryField::SessionTokens,
+                text: format!("Tokens · {}", turn_usage_text(&usage)),
+            }]),
+            None,
+        );
+    }
     document.push_section_kind(
         "Supplementary activities",
         Some(SectionKind::Supplementary),
@@ -4863,34 +4982,29 @@ pub(crate) fn turn(session: &Session, turn: &TurnResource<'_>) -> Document {
 }
 
 impl Document {
-    /// Compact summary lines after presentation settings are applied.
-    pub(crate) fn summary_lines(&self) -> Vec<String> {
+    /// Compact structured header lines after presentation settings are applied.
+    pub(crate) fn summary_header_lines(&self) -> Vec<SummaryHeaderLine> {
         self.blocks
             .iter()
             .filter_map(|block| match &block.kind {
-                BlockKind::Summary(parts) => {
-                    let text = parts
-                        .iter()
-                        .map(|part| part.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    (!text.is_empty()).then_some(text)
-                }
+                BlockKind::Summary(parts) if !parts.is_empty() => Some(SummaryHeaderLine {
+                    parts: parts.clone(),
+                }),
                 _ => None,
             })
             .collect()
     }
 }
 
-/// Compact header lines after presentation settings are applied.
+/// Compact structured header lines after presentation settings are applied.
 pub(crate) fn round_summary_lines(
     round: &RoundResource<'_>,
     settings: &DetailSettings,
-) -> Vec<String> {
+) -> Vec<SummaryHeaderLine> {
     let mut document = Document::new();
     push_round_header(&mut document, round);
     document.apply_detail_settings(settings, &BTreeMap::new());
-    document.summary_lines()
+    document.summary_header_lines()
 }
 
 /// Compact header used when a valid round has no context occurrences to list.

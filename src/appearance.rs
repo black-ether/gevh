@@ -1,4 +1,4 @@
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 
 #[derive(Clone, Copy, Default)]
 pub enum Theme {
@@ -25,6 +25,111 @@ pub(crate) enum Tone {
     Input,
     Medium,
     Output,
+}
+
+/// Fixed prototype transcript palette used only by Detail content, independent
+/// of the application theme.
+pub(crate) struct DetailPalette;
+
+impl DetailPalette {
+    pub(crate) const HEADER: Color = Color::Rgb(88, 224, 138);
+    pub(crate) const BODY: Color = Color::Rgb(245, 247, 250);
+    pub(crate) const USER_BODY: Color = Color::Rgb(31, 41, 55);
+    pub(crate) const PINK: Color = Color::Rgb(244, 114, 182);
+    pub(crate) const BLUE: Color = Color::Rgb(125, 211, 252);
+    pub(crate) const YELLOW: Color = Color::Rgb(250, 204, 21);
+    pub(crate) const DIM: Color = Color::Rgb(124, 132, 147);
+    pub(crate) const REFERENCE: Color = Color::Rgb(168, 176, 191);
+    pub(crate) const RED: Color = Color::Rgb(255, 85, 85);
+    pub(crate) const GREEN: Color = Color::Rgb(88, 224, 138);
+    pub(crate) const SESSION_BG: Color = Color::Rgb(185, 28, 28);
+    pub(crate) const ROUND_BG: Color = Color::Rgb(22, 121, 74);
+    pub(crate) const COMMAND_BG: Color = Color::Rgb(31, 41, 55);
+    pub(crate) const USER_BG: Color = Color::Rgb(250, 204, 21);
+
+    pub(crate) fn body() -> Style {
+        Style::new().fg(Self::BODY)
+    }
+
+    pub(crate) fn header() -> Style {
+        Style::new().fg(Self::HEADER).add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn summary_header() -> Style {
+        Style::new().fg(Self::BODY).add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn round_banner() -> Style {
+        Style::new()
+            .fg(Color::Rgb(255, 255, 255))
+            .bg(Self::ROUND_BG)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn round_banner_text() -> Style {
+        Style::new()
+            .fg(Color::Rgb(255, 255, 255))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn round_duration() -> Style {
+        Style::new()
+            .fg(Self::REFERENCE)
+            .add_modifier(Modifier::ITALIC)
+    }
+
+    pub(crate) fn dim() -> Style {
+        Style::new().fg(Self::DIM)
+    }
+
+    pub(crate) fn reference() -> Style {
+        Style::new().fg(Self::REFERENCE)
+    }
+
+    pub(crate) fn call_reference() -> Style {
+        Style::new()
+            .fg(Self::DIM)
+            .add_modifier(Modifier::ITALIC | Modifier::UNDERLINED)
+    }
+
+    pub(crate) fn pink() -> Style {
+        Style::new().fg(Self::PINK).add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn blue() -> Style {
+        Style::new().fg(Self::BLUE)
+    }
+
+    pub(crate) fn yellow() -> Style {
+        Style::new().fg(Self::YELLOW)
+    }
+
+    pub(crate) fn green() -> Style {
+        Style::new().fg(Self::GREEN)
+    }
+
+    pub(crate) fn red() -> Style {
+        Style::new().fg(Self::RED)
+    }
+
+    pub(crate) fn user_label() -> Style {
+        Style::new().fg(Self::YELLOW)
+    }
+
+    pub(crate) fn user_body() -> Style {
+        Style::new().fg(Self::USER_BODY).bg(Self::USER_BG)
+    }
+
+    pub(crate) fn session_badge() -> Style {
+        Style::new()
+            .fg(Color::Rgb(255, 255, 255))
+            .bg(Self::SESSION_BG)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub(crate) fn command_block() -> Style {
+        Style::new().bg(Self::COMMAND_BG)
+    }
 }
 
 impl Palette {

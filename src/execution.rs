@@ -1,5 +1,5 @@
 //! Presentation of semantic activities. Raw records stay in expanded metadata.
-use crate::appearance::{Palette, Tone};
+use crate::appearance::{DetailPalette, Palette, Tone};
 use crate::data::{Answer, Kind as Brick, Status};
 use crate::detail_settings::{DetailSettings, SectionKind, SectionState};
 use crate::session::{
@@ -9,7 +9,7 @@ use crate::session::{
     Activity, Evidence, Link, Occurrence, Session,
 };
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -426,7 +426,7 @@ pub(crate) struct DetailDocument {
     pub(crate) sections: Vec<DetailSection>,
     pub(crate) pending: bool,
     pub(crate) logical_lines: Arc<Vec<String>>,
-    pub(crate) header_lines: Vec<String>,
+    pub(crate) header_lines: Vec<document::SummaryHeaderLine>,
 }
 
 impl DetailDocument {
@@ -436,7 +436,7 @@ impl DetailDocument {
         maps: Vec<LineMap>,
         sections: Vec<DetailSection>,
         pending: bool,
-        header_lines: Vec<String>,
+        header_lines: Vec<document::SummaryHeaderLine>,
     ) -> Self {
         let logical_lines = Arc::new(
             lines
@@ -487,7 +487,14 @@ impl DetailDocument {
         let header: usize = self
             .header_lines
             .iter()
-            .map(|line| line.len() + std::mem::size_of::<String>())
+            .map(|line| {
+                line.parts
+                    .iter()
+                    .map(|part| part.text.len())
+                    .sum::<usize>()
+                    + line.parts.len().saturating_sub(1) * " · ".len()
+                    + std::mem::size_of::<document::SummaryHeaderLine>()
+            })
             .sum();
         text + maps
             + logical
@@ -1026,7 +1033,6 @@ impl FlowCache {
         let mut body = Body {
             lines: Vec::new(),
             maps: Vec::new(),
-            palette: input.palette,
             reveal: input.player.map(|player| Reveal {
                 player,
                 rate: input.rate,
@@ -1037,6 +1043,7 @@ impl FlowCache {
             focused_section: input.focused.map(str::to_owned),
             sections: Vec::new(),
             current_block: usize::MAX,
+            current_section_kind: None,
         };
         body.document(&document);
         let pending = body.reveal.as_ref().is_some_and(|reveal| reveal.pending);
@@ -1055,9 +1062,7 @@ impl FlowCache {
         width: u16,
     ) -> Option<usize> {
         if let FlowPlace::Round(id) = place {
-            if input.session.access().round(id).is_none() {
-                return None;
-            }
+            input.session.access().round(id)?;
         }
         if self.session_key.as_deref() != Some(input.session_key) {
             self.clear();
@@ -1253,6 +1258,7 @@ impl FlowCache {
         Some(start + wrapped_row_for_char(line, width, char_index))
     }
 
+    #[allow(clippy::while_let_loop)]
     pub(crate) fn prepare_window(
         &mut self,
         input: &FlowContext<'_>,
@@ -1550,14 +1556,467 @@ fn map_rendered_lines_to_source(
     maps
 }
 
+fn with_focus(style: Style, focused: bool) -> Style {
+    if focused {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style
+    }
+}
+
+fn is_pink_section(kind: SectionKind) -> bool {
+    matches!(
+        kind,
+        SectionKind::Tool
+            | SectionKind::Execution
+            | SectionKind::Action
+            | SectionKind::Command
+            | SectionKind::RecoveredCommand
+            | SectionKind::PollWriteStdin
+            | SectionKind::PollWait
+    )
+}
+
+fn thinking_title_segments(text: &str) -> Vec<(String, Style)> {
+    const SEP: &str = " · ";
+    if let Some(pos) = text.find(SEP) {
+        let mut out = Vec::new();
+        if pos > 0 {
+            out.push((text[..pos].to_owned(), DetailPalette::body()));
+        }
+        out.push((SEP.to_owned(), DetailPalette::dim()));
+        let rest = &text[pos + SEP.len()..];
+        if !rest.is_empty() {
+            out.push((rest.to_owned(), DetailPalette::call_reference()));
+        }
+        out
+    } else if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![(text.to_owned(), DetailPalette::body())]
+    }
+}
+
+fn split_label_style(
+    text: &str,
+    label_style: Style,
+    rest_style: Style,
+) -> Vec<(String, Style)> {
+    if let Some((label, rest)) = text.split_once(' ') {
+        let mut out = vec![(label.to_owned(), label_style), (" ".to_owned(), rest_style)];
+        if !rest.is_empty() {
+            out.push((rest.to_owned(), rest_style));
+        }
+        out
+    } else if text.is_empty() {
+        Vec::new()
+    } else {
+        vec![(text.to_owned(), label_style)]
+    }
+}
+
+fn split_prefix_style(
+    text: &str,
+    prefix: &str,
+    prefix_style: Style,
+    rest_style: Style,
+) -> Option<Vec<(String, Style)>> {
+    let rest = text.strip_prefix(prefix)?;
+    let mut out = vec![(prefix.to_owned(), prefix_style)];
+    if !rest.is_empty() {
+        out.push((rest.to_owned(), rest_style));
+    }
+    Some(out)
+}
+
+fn dot_style_segments(text: &str, value_style: Style) -> Vec<(String, Style)> {
+    const SEP: &str = " · ";
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(pos) = text[start..].find(SEP) {
+        let end = start + pos;
+        if end > start {
+            out.push((text[start..end].to_owned(), value_style));
+        }
+        out.push((SEP.to_owned(), DetailPalette::dim()));
+        start = end + SEP.len();
+    }
+    if start < text.len() {
+        out.push((text[start..].to_owned(), value_style));
+    } else if text.is_empty() {
+        return Vec::new();
+    }
+    out
+}
+
+fn metric_number_boundary(chars: &[(usize, char)], index: usize, forward: bool) -> bool {
+    if index >= chars.len() {
+        return true;
+    }
+    let ch = chars[index].1;
+    if ch.is_alphanumeric() || ch == '_' || ch == '.' {
+        return false;
+    }
+    if ch == '-' {
+        let neighbor = if forward {
+            index.checked_add(1).and_then(|i| chars.get(i).map(|(_, c)| *c))
+        } else {
+            index.checked_sub(1).and_then(|i| chars.get(i).map(|(_, c)| *c))
+        };
+        if neighbor.is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if ch == ':' {
+        let neighbor = if forward {
+            index.checked_add(1).and_then(|i| chars.get(i).map(|(_, c)| *c))
+        } else {
+            index.checked_sub(1).and_then(|i| chars.get(i).map(|(_, c)| *c))
+        };
+        if neighbor.is_some_and(|c| c.is_ascii_digit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_metric_number_spans(out: &mut Vec<(String, Style)>, text: &str) {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut last_byte = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !chars[i].1.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        if i > 0 && !metric_number_boundary(&chars, i - 1, false) {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < chars.len() && chars[end].1.is_ascii_digit() {
+            end += 1;
+        }
+        if end + 1 < chars.len()
+            && chars[end].1 == '.'
+            && chars[end + 1].1.is_ascii_digit()
+        {
+            end += 1;
+            while end < chars.len() && chars[end].1.is_ascii_digit() {
+                end += 1;
+            }
+        }
+        if end < chars.len() && matches!(chars[end].1, 'k' | 'K' | 'm' | 'M' | '%') {
+            let suffix_end_ok = end + 1 >= chars.len()
+                || !(chars[end + 1].1.is_alphanumeric() || chars[end + 1].1 == '_');
+            if suffix_end_ok {
+                end += 1;
+            }
+        }
+        if end < chars.len() && !metric_number_boundary(&chars, end, true) {
+            i = end;
+            continue;
+        }
+        let start_byte = chars[i].0;
+        let end_byte = if end < chars.len() {
+            chars[end].0
+        } else {
+            text.len()
+        };
+        if start_byte > last_byte {
+            out.push((text[last_byte..start_byte].to_owned(), DetailPalette::body()));
+        }
+        out.push((text[start_byte..end_byte].to_owned(), DetailPalette::yellow()));
+        last_byte = end_byte;
+        i = end;
+    }
+    if last_byte < text.len() {
+        out.push((text[last_byte..].to_owned(), DetailPalette::body()));
+    } else if out.is_empty() && !text.is_empty() {
+        out.push((text.to_owned(), DetailPalette::body()));
+    }
+}
+
+fn parse_unit_value(token: &str) -> Option<f64> {
+    let (number, factor) = [
+        ("min", 60.0),
+        ("ms", 0.001),
+        ("s", 1.0),
+        ("m", 60.0),
+        ("h", 3600.0),
+    ]
+    .into_iter()
+    .find_map(|(suffix, factor)| {
+        token
+            .strip_suffix(suffix)
+            .map(|value| (value, factor))
+    })?;
+    let value = number.trim().parse::<f64>().ok()?;
+    value.is_finite().then_some(value * factor)
+}
+
+fn parse_duration_text(text: &str) -> Option<f64> {
+    let mut text = text.trim();
+    if let Some(rest) = text.strip_prefix('≈') {
+        text = rest.trim();
+    }
+    if let Some(rest) = text.strip_prefix('<') {
+        text = rest.trim();
+    }
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut total = 0.0;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        if let Some(value) = parse_unit_value(tokens[index]) {
+            total += value;
+            index += 1;
+            continue;
+        }
+        if index + 1 < tokens.len() {
+            let joined = format!("{}{}", tokens[index], tokens[index + 1]);
+            if let Some(value) = parse_unit_value(&joined) {
+                total += value;
+                index += 2;
+                continue;
+            }
+        }
+        return None;
+    }
+    Some(total)
+}
+
+fn duration_style(text: &str) -> Style {
+    match parse_duration_text(text) {
+        Some(seconds) if seconds < 3.0 => DetailPalette::green(),
+        Some(seconds) if seconds > 15.0 => DetailPalette::red(),
+        _ => DetailPalette::yellow(),
+    }
+}
+
+fn status_value_style(text: &str) -> Style {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("failed")
+        || lower.contains("cancelled")
+        || lower.contains("error")
+        || lower.contains("unresolved")
+    {
+        DetailPalette::red()
+    } else if lower.contains("completed")
+        || lower.contains("recorded")
+        || lower.contains("succeeded")
+    {
+        DetailPalette::green()
+    } else if lower.contains("running")
+        || lower.contains("incomplete")
+        || lower.contains("unavailable")
+        || lower.contains("unknown")
+        || lower.contains("parsed only")
+    {
+        DetailPalette::yellow()
+    } else {
+        DetailPalette::body()
+    }
+}
+
+fn metric_chunk_segments(text: &str) -> Vec<(String, Style)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    for label in [
+        "Invocation ",
+        "Execution ID ",
+        "Response ID ",
+        "Call ID ",
+        "Call reference ",
+        "Reference ",
+    ] {
+        if let Some(segments) = split_prefix_style(
+            text,
+            label,
+            DetailPalette::summary_header(),
+            DetailPalette::call_reference(),
+        ) {
+            return segments;
+        }
+    }
+    if let Some(segments) = split_prefix_style(
+        text,
+        "Tool ",
+        DetailPalette::summary_header(),
+        DetailPalette::pink(),
+    ) {
+        return segments;
+    }
+    for prefix in ["Exit ", "exit "] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let style = if rest.trim() == "0" {
+                DetailPalette::green()
+            } else {
+                DetailPalette::yellow()
+            };
+            return vec![(text.to_owned(), style)];
+        }
+    }
+    if parse_duration_text(text).is_some() {
+        return vec![(text.to_owned(), duration_style(text))];
+    }
+    let mut out = Vec::new();
+    push_metric_number_spans(&mut out, text);
+    out
+}
+
+fn metric_segments(text: &str) -> Vec<(String, Style)> {
+    const SEP: &str = " · ";
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while let Some(pos) = text[start..].find(SEP) {
+        let end = start + pos;
+        out.extend(metric_chunk_segments(&text[start..end]));
+        out.push((SEP.to_owned(), DetailPalette::dim()));
+        start = end + SEP.len();
+    }
+    out.extend(metric_chunk_segments(&text[start..]));
+    out
+}
+
+pub(crate) fn styled_metric_line(text: &str) -> Line<'static> {
+    let spans = metric_segments(&clean(text))
+        .into_iter()
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, style)| Span::styled(text, style))
+        .collect::<Vec<_>>();
+    Line::from(spans)
+}
+
+fn summary_is_banner(parts: &[document::SummaryPart]) -> bool {
+    parts.iter().any(|part| {
+        part.field == document::SummaryField::Identity
+            && (part.text.starts_with('#')
+                || part.text.starts_with("Turn ")
+                || part.text.starts_with("Round "))
+    })
+}
+
+fn summary_part_segments(
+    part: &document::SummaryPart,
+    text: &str,
+    banner: bool,
+) -> Vec<(String, Style)> {
+    use document::SummaryField::*;
+    if text.is_empty() {
+        return Vec::new();
+    }
+    match part.field {
+        SessionTitle => vec![(text.to_owned(), DetailPalette::summary_header())],
+        SessionRule => vec![(text.to_owned(), DetailPalette::dim())],
+        SessionBadge => vec![(text.to_owned(), DetailPalette::session_badge())],
+        SessionStarted => split_label_style(
+            text,
+            DetailPalette::summary_header(),
+            DetailPalette::body(),
+        ),
+        SessionDuration | Duration => {
+            if let Some(segments) = split_prefix_style(
+                text,
+                "Duration ",
+                DetailPalette::summary_header(),
+                DetailPalette::round_duration(),
+            ) {
+                segments
+            } else {
+                vec![(text.to_owned(), DetailPalette::round_duration())]
+            }
+        }
+        SessionModel => dot_style_segments(text, DetailPalette::pink()),
+        TokenUsage | SessionTokens => metric_segments(text),
+        Identity => {
+            if banner {
+                vec![(text.to_owned(), DetailPalette::round_banner_text())]
+            } else if let Some(rest) = text.strip_prefix("Execution · ") {
+                vec![
+                    ("Execution".to_owned(), DetailPalette::summary_header()),
+                    (" · ".to_owned(), DetailPalette::dim()),
+                    (rest.to_owned(), DetailPalette::pink()),
+                ]
+            } else {
+                vec![(text.to_owned(), DetailPalette::summary_header())]
+            }
+        }
+        ResponseStatus | ResponseStatusExceptional => {
+            let style = if banner {
+                DetailPalette::round_banner_text()
+            } else {
+                status_value_style(text)
+            };
+            vec![(text.to_owned(), style)]
+        }
+    }
+}
+
+pub(crate) fn styled_summary_header_line(line: &document::SummaryHeaderLine) -> Line<'static> {
+    let banner = summary_is_banner(&line.parts);
+    let mut spans = Vec::new();
+    for (index, part) in line.parts.iter().enumerate() {
+        let separator_style = if banner {
+            DetailPalette::round_banner_text().bg(DetailPalette::ROUND_BG)
+        } else {
+            DetailPalette::dim()
+        };
+        if index > 0 {
+            spans.push(Span::styled(" · ", separator_style));
+        }
+        let cleaned = clean(&part.text);
+        for (text, style) in summary_part_segments(part, &cleaned, banner) {
+            let style = if banner {
+                style.bg(DetailPalette::ROUND_BG)
+            } else {
+                style
+            };
+            spans.push(Span::styled(text, style));
+        }
+    }
+    let style = if banner {
+        Style::new().bg(DetailPalette::ROUND_BG)
+    } else {
+        Style::default()
+    };
+    Line::from(spans).style(style)
+}
+
+fn execution_field_segments(
+    field: document::ExecutionField,
+    text: &str,
+) -> Vec<(String, Style)> {
+    use document::ExecutionField::*;
+    if text.is_empty() {
+        return Vec::new();
+    }
+    match field {
+        ExitCode => {
+            let style = if text.split_whitespace().last() == Some("0") {
+                DetailPalette::green()
+            } else {
+                DetailPalette::yellow()
+            };
+            vec![(text.to_owned(), style)]
+        }
+        Duration => vec![(text.to_owned(), duration_style(text))],
+        Status | ResultStatus => vec![(text.to_owned(), status_value_style(text))],
+        YieldedSession | NativeProcess => metric_segments(text),
+    }
+}
+
 struct Body<'a> {
     lines: Vec<Line<'static>>,
     maps: Vec<LineMap>,
-    palette: &'a Palette,
     reveal: Option<Reveal<'a>>,
     focused_section: Option<String>,
     sections: Vec<DetailSection>,
     current_block: usize,
+    current_section_kind: Option<SectionKind>,
 }
 
 impl Body<'_> {
@@ -1584,36 +2043,91 @@ impl Body<'_> {
         self.lines.push(line);
     }
 
-    fn section(&mut self, title: &str, focused: bool, foldable: bool, collapsed: bool) {
+    fn push_styled_line(&mut self, segments: Vec<(String, Style)>, map: Vec<Option<usize>>, line_style: Style) {
+        let spans = segments
+            .into_iter()
+            .filter(|(text, _)| !text.is_empty())
+            .map(|(text, style)| Span::styled(text, style))
+            .collect::<Vec<_>>();
+        self.push_line(Line::from(spans).style(line_style), map);
+    }
+
+    fn section(
+        &mut self,
+        title: &str,
+        kind: Option<SectionKind>,
+        focused: bool,
+        foldable: bool,
+        collapsed: bool,
+    ) {
         if !self.lines.is_empty() {
             self.push_synthetic(Line::default());
         }
-        let mut style = Style::new().fg(self.palette.accent).bold();
-        if focused {
-            style = style.add_modifier(Modifier::REVERSED);
-        }
         let (cleaned, title_map) = clean_mapped(title, 0);
-        let mut text = String::new();
+        let mut spans = Vec::new();
         let mut map = Vec::new();
         if foldable {
-            text.push(if collapsed { '▸' } else { '▾' });
-            text.push(' ');
+            spans.push(Span::styled(
+                if collapsed { "▸ " } else { "▾ " },
+                with_focus(DetailPalette::dim(), focused),
+            ));
             map.push(None);
             map.push(None);
         }
-        text.push_str(&cleaned);
-        map.extend(title_map);
-        self.push_line(Line::styled(text, style), map);
+        match kind {
+            Some(SectionKind::UserInput | SectionKind::Steering) => {
+                let style = DetailPalette::user_label();
+                spans.push(Span::styled(
+                    "\u{f007} ",
+                    with_focus(style, focused),
+                ));
+                map.push(None);
+                map.push(None);
+                spans.push(Span::styled(cleaned, with_focus(style, focused)));
+                map.extend(title_map);
+            }
+            Some(SectionKind::Thinking) => {
+                spans.push(Span::styled(
+                    "\u{f475} ",
+                    with_focus(DetailPalette::header(), focused),
+                ));
+                map.push(None);
+                map.push(None);
+                for (text, style) in thinking_title_segments(&cleaned) {
+                    spans.push(Span::styled(text, with_focus(style, focused)));
+                }
+                map.extend(title_map);
+            }
+            Some(kind) if is_pink_section(kind) => {
+                spans.push(Span::styled(
+                    cleaned,
+                    with_focus(DetailPalette::pink(), focused),
+                ));
+                map.extend(title_map);
+            }
+            _ => {
+                spans.push(Span::styled(
+                    cleaned,
+                    with_focus(DetailPalette::summary_header(), focused),
+                ));
+                map.extend(title_map);
+            }
+        }
+        self.push_line(Line::from(spans), map);
     }
 
-    fn plain_with_base(&mut self, text: &str, base: usize) {
+    fn plain_with_base_styled(&mut self, text: &str, base: usize, style: Style) {
         for (offset, line) in source_lines(text) {
             let (cleaned, map) = clean_mapped(line, base + offset);
             self.push_line(
-                Line::styled(cleaned, Style::new().fg(Color::Rgb(198, 204, 218))),
+                Line::from(Span::styled(cleaned, style)),
                 map,
             );
         }
+    }
+
+    fn plain_with_base(&mut self, text: &str, base: usize) {
+        self.plain_with_base_styled(text, base, DetailPalette::body());
     }
 
     fn plain(&mut self, text: &str) {
@@ -1623,44 +2137,143 @@ impl Body<'_> {
     fn field(&mut self, key: &str, value: &str) {
         let key_len = key.chars().count();
         let (clean_key, key_map) = clean_mapped(key, 0);
-        let label = Span::styled(
-            format!("{clean_key}  "),
-            Style::new().fg(self.palette.muted),
-        );
+        let label = Span::styled(format!("{clean_key}  "), DetailPalette::dim());
+        let value_style = if matches!(
+            key,
+            "Reference" | "Invocation" | "Execution ID" | "Response ID" | "Call ID"
+        ) {
+            DetailPalette::call_reference()
+        } else {
+            DetailPalette::body()
+        };
         if value.contains('\n') {
             let mut map = key_map;
             map.push(None);
             map.push(None);
             self.push_line(Line::from(label), map);
-            self.plain_with_base(value, key_len + 1);
+            self.plain_with_base_styled(value, key_len + 1, value_style);
         } else {
             let (clean_value, value_map) = clean_mapped(value, key_len + 2);
             let mut map = key_map;
             map.push(Some(key_len));
             map.push(Some(key_len + 1));
             map.extend(value_map);
-            self.push_line(Line::from(vec![label, Span::raw(clean_value)]), map);
+            self.push_line(
+                Line::from(vec![label, Span::styled(clean_value, value_style)]),
+                map,
+            );
         }
     }
 
     fn metrics_mapped(&mut self, source: &str, prefix: &str) {
         let (cleaned, source_map) = clean_mapped(source, 0);
-        let mut text = String::new();
         let mut map = Vec::new();
+        let mut segments = Vec::new();
         if !prefix.is_empty() {
-            text.push_str(prefix);
             map.extend(std::iter::repeat_n(None, prefix.chars().count()));
+            segments.push((prefix.to_owned(), DetailPalette::dim()));
         }
-        text.push_str(&cleaned);
         map.extend(source_map);
-        self.push_line(Line::styled(text, Style::new().fg(self.palette.muted)), map);
+        segments.extend(metric_segments(&cleaned));
+        self.push_styled_line(segments, map, Style::default());
     }
 
     fn metrics(&mut self, text: String) {
         self.metrics_mapped(&text, "");
     }
 
+    fn summary(&mut self, parts: &[document::SummaryPart]) {
+        if parts.is_empty() {
+            return;
+        }
+        let banner = summary_is_banner(parts);
+        let mut spans = Vec::new();
+        let mut map = Vec::new();
+        let mut source_offset = 0usize;
+        for (index, part) in parts.iter().enumerate() {
+            let separator_style = if banner {
+                DetailPalette::round_banner_text().bg(DetailPalette::ROUND_BG)
+            } else {
+                DetailPalette::dim()
+            };
+            if index > 0 {
+                spans.push(Span::styled(" · ", separator_style));
+                map.extend([None, None, None]);
+                source_offset += 3;
+            }
+            let (cleaned, part_map) = clean_mapped(&part.text, source_offset);
+            if !cleaned.is_empty() {
+                for (text, style) in summary_part_segments(part, &cleaned, banner) {
+                    let style = if banner {
+                        style.bg(DetailPalette::ROUND_BG)
+                    } else {
+                        style
+                    };
+                    spans.push(Span::styled(text, style));
+                }
+                map.extend(part_map);
+            }
+            source_offset += part.text.chars().count();
+        }
+        let style = if banner {
+            Style::new().bg(DetailPalette::ROUND_BG)
+        } else {
+            Style::default()
+        };
+        self.push_line(Line::from(spans).style(style), map);
+    }
+
+    fn execution_outcome(&mut self, parts: &[document::ExecutionPart]) {
+        let mut segments = vec![
+            ("Outcome".to_owned(), DetailPalette::summary_header()),
+            (" · ".to_owned(), DetailPalette::dim()),
+        ];
+        let mut map = vec![None; "Outcome · ".chars().count()];
+        let mut source_offset = 0usize;
+        for (index, part) in parts.iter().enumerate() {
+            if index > 0 {
+                segments.push((" · ".to_owned(), DetailPalette::dim()));
+                map.extend([None, None, None]);
+                source_offset += 3;
+            }
+            let (cleaned, part_map) = clean_mapped(&part.text, source_offset);
+            if !cleaned.is_empty() {
+                segments.extend(execution_field_segments(part.field, &cleaned));
+                map.extend(part_map);
+            }
+            source_offset += part.text.chars().count();
+        }
+        self.push_styled_line(segments, map, Style::default());
+    }
+
+    fn prepend_narration_glyph(&mut self, start: usize) {
+        let Some(index) = (start..self.lines.len()).find(|&index| {
+            self.lines[index]
+                .spans
+                .iter()
+                .any(|span| !span.content.is_empty())
+        }) else {
+            return;
+        };
+        let old = std::mem::take(&mut self.lines[index]);
+        let mut spans = Vec::with_capacity(old.spans.len() + 1);
+        spans.push(Span::styled("\u{f4be} ", DetailPalette::header()));
+        spans.extend(old.spans);
+        self.lines[index] = Line::from(spans).style(old.style);
+        if let Some(map) = self.maps.get_mut(index) {
+            map.source.splice(0..0, [None, None]);
+        }
+    }
+
     fn message(&mut self, role: Role, parts: &[String], source: &str) {
+        let narration = matches!(
+            role,
+            Role::FinalAnswer | Role::Assistant | Role::Commentary
+        );
+        let user = matches!(
+            self.current_section_kind,
+            Some(SectionKind::UserInput | SectionKind::Steering)
+        );
         if matches!(role, Role::FinalAnswer | Role::Assistant) {
             let md = parts
                 .join("\n")
@@ -1670,15 +2283,27 @@ impl Body<'_> {
                 .join("\n");
             let rendered = crate::answer::render(&Answer::Markdown(md));
             let maps = map_rendered_lines_to_source(&rendered, source, self.current_block);
+            let start = self.lines.len();
             for (line, map) in rendered.into_iter().zip(maps) {
                 self.maps.push(map);
                 self.lines.push(line);
             }
+            if narration && self.reveal.is_none() {
+                self.prepend_narration_glyph(start);
+            }
         } else {
+            let start = self.lines.len();
             let mut base = 0usize;
             for part in parts {
-                self.plain_with_base(part, base);
+                if user {
+                    self.plain_with_base_styled(part, base, DetailPalette::user_body());
+                } else {
+                    self.plain_with_base(part, base);
+                }
                 base += part.chars().count() + 1;
+            }
+            if narration && self.reveal.is_none() {
+                self.prepend_narration_glyph(start);
             }
         }
     }
@@ -1691,9 +2316,16 @@ impl Body<'_> {
             combined.append(&mut line_map);
             self.push_line(
                 Line::from(vec![
-                    Span::styled(prefix, Style::new().fg(self.palette.accent)),
-                    Span::styled(cleaned, Style::new().bold()),
-                ]),
+                    Span::styled(
+                        prefix,
+                        DetailPalette::reference().bg(DetailPalette::COMMAND_BG),
+                    ),
+                    Span::styled(
+                        cleaned,
+                        DetailPalette::blue().bg(DetailPalette::COMMAND_BG),
+                    ),
+                ])
+                .style(DetailPalette::command_block()),
                 combined,
             );
         }
@@ -1703,25 +2335,13 @@ impl Body<'_> {
         self.current_block = origin;
         let source = document::block_text(kind);
         match kind {
-            document::BlockKind::Section(title) => self.section(title, false, false, false),
-            document::BlockKind::Summary(parts) => {
-                let text = parts
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if !text.is_empty() {
-                    self.metrics(text);
-                }
+            document::BlockKind::Section(title) => {
+                self.section(title, None, false, false, false)
             }
+            document::BlockKind::Summary(parts) => self.summary(parts),
             document::BlockKind::ExecutionOutcome(parts) => {
-                let text = parts
-                    .iter()
-                    .map(|part| part.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                if !text.is_empty() {
-                    self.metrics_mapped(&text, "Outcome · ");
+                if source.is_some() {
+                    self.execution_outcome(parts);
                 }
             }
             document::BlockKind::Metrics(text) => self.metrics(text.clone()),
@@ -1735,14 +2355,14 @@ impl Body<'_> {
             document::BlockKind::Code { text, .. } => self.plain(text),
             document::BlockKind::Diff(diff) => {
                 for (offset, line) in source_lines(diff) {
-                    let color = match line.chars().next() {
-                        Some('+') => Color::Rgb(125, 219, 155),
-                        Some('-') => Color::Rgb(255, 145, 145),
-                        Some('@') => self.palette.accent,
-                        _ => Color::Rgb(198, 204, 218),
+                    let style = match line.chars().next() {
+                        Some('+') => DetailPalette::green(),
+                        Some('-') => DetailPalette::red(),
+                        Some('@') => DetailPalette::yellow(),
+                        _ => DetailPalette::body(),
                     };
                     let (cleaned, map) = clean_mapped(line, offset);
-                    self.push_line(Line::styled(cleaned, Style::new().fg(color)), map);
+                    self.push_line(Line::styled(cleaned, style), map);
                 }
             }
         }
@@ -1756,12 +2376,14 @@ impl Body<'_> {
             if let document::BlockKind::Section(title) = &document.blocks[index].kind {
                 let title = title.clone();
                 let key = document.blocks[index].section_key.clone();
+                let kind = document.blocks[index].section_kind;
                 collapsed = document.blocks[index].collapsed;
                 self.current_block = document.blocks[index].origin;
+                self.current_section_kind = kind;
                 let focused =
                     !key.is_empty() && self.focused_section.as_deref() == Some(key.as_str());
                 let foldable = !key.is_empty();
-                self.section(&title, focused, foldable, collapsed);
+                self.section(&title, kind, focused, foldable, collapsed);
                 if foldable {
                     self.sections.push(DetailSection {
                         key,
@@ -2183,7 +2805,7 @@ pub(crate) fn content_playback_detail_interactive(
 pub(crate) fn content_playback_detail_with_settings(
     s: &Session,
     view: &SemanticActivity<'_>,
-    palette: &Palette,
+    _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
@@ -2192,7 +2814,6 @@ pub(crate) fn content_playback_detail_with_settings(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2203,6 +2824,7 @@ pub(crate) fn content_playback_detail_with_settings(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::content(s, view);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -2221,7 +2843,7 @@ pub(crate) fn grouped_playback_detail_interactive(
     s: &Session,
     view: &SemanticActivity<'_>,
     group: &crate::session::InferenceGroup,
-    palette: &Palette,
+    _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
@@ -2230,7 +2852,6 @@ pub(crate) fn grouped_playback_detail_interactive(
         s,
         view,
         group,
-        palette,
         player,
         rate,
         &DetailSettings::default(),
@@ -2242,7 +2863,6 @@ pub(crate) fn grouped_playback_detail_with_settings(
     s: &Session,
     view: &SemanticActivity<'_>,
     group: &crate::session::InferenceGroup,
-    palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
@@ -2251,7 +2871,6 @@ pub(crate) fn grouped_playback_detail_with_settings(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2262,6 +2881,7 @@ pub(crate) fn grouped_playback_detail_with_settings(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::inference(s, group);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -2279,7 +2899,6 @@ pub(crate) fn action_playback_detail_with_settings(
     s: &Session,
     view: &SemanticActivity<'_>,
     group: &crate::session::ActionGroup,
-    palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
@@ -2288,7 +2907,6 @@ pub(crate) fn action_playback_detail_with_settings(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2299,6 +2917,7 @@ pub(crate) fn action_playback_detail_with_settings(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::action(s, group);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -2317,17 +2936,16 @@ pub(crate) fn action_playback_detail_with_settings(
 pub(crate) fn round_detail_with_header(
     s: &Session,
     round: crate::session::RoundResource<'_>,
-    palette: &Palette,
+    _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
     sections: (&BTreeMap<String, bool>, &BTreeSet<String>, Option<&str>),
-) -> (Vec<String>, GroupedDetail) {
+) -> (Vec<document::SummaryHeaderLine>, GroupedDetail) {
     let model = round.model();
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2338,10 +2956,11 @@ pub(crate) fn round_detail_with_header(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::round(s, &round);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
-    let header = document.summary_lines();
+    let header = document.summary_header_lines();
     body.document(&document);
     let drop = header.len().min(body.lines.len());
     if drop > 0 {
@@ -2514,7 +3133,7 @@ pub(crate) fn round_file(
 
 pub(crate) fn supplementary_playback_detail_with_settings(
     s: &Session,
-    palette: &Palette,
+    _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
@@ -2523,7 +3142,6 @@ pub(crate) fn supplementary_playback_detail_with_settings(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2534,6 +3152,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::supplementary(s);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -2550,7 +3169,7 @@ pub(crate) fn supplementary_playback_detail_with_settings(
 pub(crate) fn turn_playback_detail_with_settings(
     s: &Session,
     turn: crate::session::TurnResource<'_>,
-    palette: &Palette,
+    _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
@@ -2559,7 +3178,6 @@ pub(crate) fn turn_playback_detail_with_settings(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2570,6 +3188,7 @@ pub(crate) fn turn_playback_detail_with_settings(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::turn(s, &turn);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -2696,7 +3315,7 @@ pub(crate) fn turn_metadata(
 pub(crate) fn execution_playback_detail_with_settings(
     s: &Session,
     execution: crate::session::ExecutionResource<'_>,
-    palette: &Palette,
+    _palette: &Palette,
     player: Option<&crate::session::playback::Playback>,
     rate: u32,
     settings: &DetailSettings,
@@ -2705,7 +3324,6 @@ pub(crate) fn execution_playback_detail_with_settings(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: player.map(|player| Reveal {
             player,
             rate,
@@ -2716,6 +3334,7 @@ pub(crate) fn execution_playback_detail_with_settings(
         focused_section: sections.2.map(str::to_owned),
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     let mut document = document::execution(s, &execution);
     document.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
@@ -2899,11 +3518,11 @@ pub(crate) fn input_detail(
     let mut body = Body {
         lines: vec![],
         maps: Vec::new(),
-        palette,
         reveal: None,
         focused_section: None,
         sections: Vec::new(),
         current_block: usize::MAX,
+        current_section_kind: None,
     };
     body.metrics(format!(
         "Round {:02} · input {} · {} · line {}",
@@ -3128,6 +3747,7 @@ pub(crate) fn metadata(s: &Session, a: &Activity) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use ratatui::style::Color;
     fn view<'a>(s: &'a Session, a: &Activity) -> SemanticActivity<'a> {
         s.semantic_activity(&a.id).unwrap()
     }
@@ -3145,19 +3765,18 @@ mod tests {
     }
     #[test]
     fn detail_section_headers_use_triangles_only_for_foldable_sections() {
-        let palette = crate::appearance::Theme::default().palette();
         let mut body = Body {
             lines: vec![],
             maps: Vec::new(),
-            palette: &palette,
-            reveal: None,
+                reveal: None,
             focused_section: None,
             sections: Vec::new(),
             current_block: usize::MAX,
+            current_section_kind: None,
         };
-        body.section("Folded", false, true, true);
-        body.section("Unfolded", false, true, false);
-        body.section("Heading", false, false, false);
+        body.section("Folded", None, false, true, true);
+        body.section("Unfolded", None, false, true, false);
+        body.section("Heading", None, false, false, false);
         let texts: Vec<String> = body.lines.iter().map(ToString::to_string).collect();
         assert_eq!(texts, ["▸ Folded", "", "▾ Unfolded", "", "Heading"]);
         for line in &body.lines {
@@ -3165,8 +3784,9 @@ mod tests {
         }
         assert_eq!(unicode_width::UnicodeWidthStr::width("▸"), 1);
         assert_eq!(unicode_width::UnicodeWidthStr::width("▾"), 1);
-        assert_eq!(body.lines[0].style.fg, Some(palette.accent));
-        assert!(body.lines[0].style.add_modifier.contains(Modifier::BOLD));
+        let title_span = body.lines[0].spans.last().unwrap();
+        assert_eq!(title_span.style.fg, Some(DetailPalette::BODY));
+        assert!(title_span.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -3421,7 +4041,9 @@ mod tests {
                 ..
             }
         ));
-        assert!(detail(&s, answer).iter().any(|line| line == "An answer"));
+        assert!(detail(&s, answer)
+            .iter()
+            .any(|line| line == "\u{f4be} An answer"));
     }
 
     #[test]
@@ -3459,7 +4081,7 @@ mod tests {
                 .unwrap()
                 .style
                 .fg,
-            Some(Color::Rgb(125, 219, 155))
+            Some(DetailPalette::HEADER)
         );
     }
     #[test]
@@ -3657,7 +4279,7 @@ mod tests {
         assert_eq!(Status::from(model.status), Status::Unknown);
         assert_eq!(timing(&model, false), "");
         assert_eq!(duration_line(&model), "Duration · Unavailable");
-        assert_eq!(primary(&s, 0), "Checking data");
+        assert_eq!(primary(&s, 0), "\u{f4be} Checking data");
         assert!(detail(&s, &s.activities[0])
             .join("\n")
             .contains("Parent · Recorded · #1"));
@@ -3668,6 +4290,211 @@ mod tests {
             primary(&s, 1),
             "Tokens · 12 input · 0 cached input · 2 reasoning\nAgent Feedback · progress · #2"
         );
+    }
+
+    #[test]
+    fn fixed_detail_palette_preserves_summary_fields_and_role_styles() {
+        use crate::detail_settings::SectionKind;
+        use crate::session::document::{ExecutionField, ExecutionPart, SummaryField};
+        use crate::session::semantic::Role;
+
+        let session = import("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+        let round = session.access().rounds().next().unwrap();
+        let palette = crate::appearance::Theme::default().palette();
+        let expansion = BTreeMap::new();
+        let reveals = BTreeSet::new();
+        let settings = DetailSettings::default();
+        let (headers, _) = round_detail_with_header(
+            &session,
+            round,
+            &palette,
+            None,
+            0,
+            &settings,
+            (&expansion, &reveals, None),
+        );
+        assert_eq!(headers.len(), 2);
+        assert!(headers[0].parts.iter().any(|part| {
+            part.field == SummaryField::Identity
+                && part.text.contains("Turn 01")
+                && part.text.contains("Round 01")
+        }));
+        assert!(headers[0]
+            .parts
+            .iter()
+            .any(|part| part.field == SummaryField::Duration));
+        assert!(headers[1]
+            .parts
+            .iter()
+            .any(|part| part.field == SummaryField::TokenUsage));
+        let banner = styled_summary_header_line(&headers[0]);
+        assert_eq!(banner.style.bg, Some(DetailPalette::ROUND_BG));
+        let identity = banner
+            .spans
+            .iter()
+            .find(|span| span.content.contains("Turn 01"))
+            .unwrap();
+        assert_eq!(identity.style.fg, Some(Color::Rgb(255, 255, 255)));
+        assert!(identity.style.add_modifier.contains(Modifier::BOLD));
+        let duration = banner
+            .spans
+            .iter()
+            .find(|span| span.style.add_modifier.contains(Modifier::ITALIC))
+            .unwrap();
+        assert_eq!(duration.style.fg, Some(DetailPalette::REFERENCE));
+        assert!(!duration.style.add_modifier.contains(Modifier::BOLD));
+        let tokens = styled_summary_header_line(&headers[1]);
+        assert!(tokens
+            .spans
+            .iter()
+            .any(|span| span.content == "21065" && span.style.fg == Some(DetailPalette::YELLOW)));
+        assert!(tokens
+            .spans
+            .iter()
+            .any(|span| span.content == " · " && span.style.fg == Some(DetailPalette::DIM)));
+
+        let mut body = Body {
+            lines: Vec::new(),
+            maps: Vec::new(),
+            reveal: None,
+            focused_section: None,
+            sections: Vec::new(),
+            current_block: 0,
+            current_section_kind: None,
+        };
+        body.section("User", Some(SectionKind::UserInput), false, true, false);
+        let user_header = body.lines.last().unwrap();
+        let user_glyph = user_header
+            .spans
+            .iter()
+            .find(|span| span.content == "\u{f007} ")
+            .unwrap();
+        assert_eq!(user_glyph.style.fg, Some(DetailPalette::YELLOW));
+        assert!(user_header
+            .spans
+            .iter()
+            .any(|span| span.content == "User" && span.style.fg == Some(DetailPalette::YELLOW)));
+        body.current_section_kind = Some(SectionKind::UserInput);
+        body.message(Role::User, &["question".to_owned()], "question");
+        let user_line = body.lines.last().unwrap();
+        assert_eq!(user_line.spans[0].style.fg, Some(DetailPalette::USER_BODY));
+        assert_eq!(user_line.spans[0].style.bg, Some(DetailPalette::USER_BG));
+
+        body.section("Thinking", Some(SectionKind::Thinking), false, true, true);
+        let thinking = body.lines.last().unwrap();
+        assert!(thinking
+            .spans
+            .iter()
+            .any(|span| span.content == "\u{f475} " && span.style.fg == Some(DetailPalette::HEADER)));
+        assert!(thinking
+            .spans
+            .iter()
+            .any(|span| span.content == "Thinking" && span.style.fg == Some(DetailPalette::BODY)));
+
+        body.section("Tool · exec", Some(SectionKind::Tool), false, false, false);
+        let tool = body.lines.last().unwrap();
+        assert!(tool.spans.iter().any(|span| {
+            span.content == "Tool · exec"
+                && span.style.fg == Some(DetailPalette::PINK)
+                && span.style.add_modifier.contains(Modifier::BOLD)
+        }));
+
+        body.command("echo hi");
+        let command = body.lines.last().unwrap();
+        assert_eq!(command.style.bg, Some(DetailPalette::COMMAND_BG));
+        assert!(command
+            .spans
+            .iter()
+            .any(|span| span.content == "echo hi" && span.style.fg == Some(DetailPalette::BLUE)));
+
+        body.execution_outcome(&[
+            ExecutionPart {
+                field: ExecutionField::ExitCode,
+                text: "Exit 0".into(),
+            },
+            ExecutionPart {
+                field: ExecutionField::Duration,
+                text: "200 ms".into(),
+            },
+            ExecutionPart {
+                field: ExecutionField::Status,
+                text: "Failed".into(),
+            },
+        ]);
+        let outcome = body.lines.last().unwrap();
+        assert!(outcome
+            .spans
+            .iter()
+            .any(|span| span.content == "Exit 0" && span.style.fg == Some(DetailPalette::GREEN)));
+        assert!(outcome
+            .spans
+            .iter()
+            .any(|span| span.content == "200 ms" && span.style.fg == Some(DetailPalette::GREEN)));
+        assert!(outcome
+            .spans
+            .iter()
+            .any(|span| span.content == "Failed" && span.style.fg == Some(DetailPalette::RED)));
+
+        body.field("Reference", "call-1");
+        let reference = body.lines.last().unwrap();
+        assert!(reference.spans.iter().any(|span| {
+            span.content == "call-1"
+                && span.style.fg == Some(DetailPalette::DIM)
+                && span
+                    .style
+                    .add_modifier
+                    .contains(Modifier::ITALIC | Modifier::UNDERLINED)
+        }));
+
+        body.metrics("Round 01 · 21065 input".into());
+        let metric = body.lines.last().unwrap();
+        assert!(metric
+            .spans
+            .iter()
+            .any(|span| span.content == "01" && span.style.fg == Some(DetailPalette::YELLOW)));
+        assert!(metric
+            .spans
+            .iter()
+            .any(|span| span.content == "21065" && span.style.fg == Some(DetailPalette::YELLOW)));
+        assert!(metric
+            .spans
+            .iter()
+            .any(|span| span.content == " · " && span.style.fg == Some(DetailPalette::DIM)));
+
+        body.current_section_kind = Some(SectionKind::FinalAnswer);
+        body.message(Role::FinalAnswer, &["answer".to_owned()], "answer");
+        let answer = body.lines.last().unwrap();
+        assert!(answer
+            .spans
+            .iter()
+            .any(|span| span.content == "\u{f4be} " && span.style.fg == Some(DetailPalette::HEADER)));
+        assert!(answer.to_string().contains("answer"));
+
+        let overview = document::session_overview(&session);
+        let summaries = overview.summary_header_lines();
+        assert!(summaries
+            .iter()
+            .flat_map(|line| &line.parts)
+            .any(|part| part.field == SummaryField::SessionBadge
+                && part.text == "codex · Session id1"));
+        assert!(summaries
+            .iter()
+            .flat_map(|line| &line.parts)
+            .any(|part| part.field == SummaryField::SessionStarted));
+        assert!(summaries
+            .iter()
+            .flat_map(|line| &line.parts)
+            .any(|part| part.field == SummaryField::SessionDuration));
+        let flat = overview
+            .blocks
+            .iter()
+            .filter_map(|block| document::block_text(&block.kind))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(flat.contains("Tokens · "), "{flat}");
+        for forbidden in ["fresh", "context peak", "cache hit", "total round time"] {
+            assert!(!flat.to_ascii_lowercase().contains(forbidden), "{flat}");
+        }
     }
 
     #[test]

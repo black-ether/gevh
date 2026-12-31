@@ -16,7 +16,7 @@ use crate::app::{
     NoteAvailability, NoteConflictChoice, NoteConflictKind, NoteConflictPrompt, NoteConflictStage,
     NoteDiskContent, PromptInput, Scrollbar, SettingsPage, StorageButton,
 };
-use crate::appearance::{tint, BrickWeight, Palette, Tone};
+use crate::appearance::{tint, BrickWeight, DetailPalette, Palette, Tone};
 use crate::data::{Io, Status};
 use crate::layout::Size;
 use crate::session_view::WallMode;
@@ -2260,7 +2260,6 @@ fn draw_wall_area(
 /// from this view's own flow. Asking the frame's shared hit rectangles instead would let
 /// another pane — which drew earlier and may show the same slot index — pull this wall's
 /// parked selection back into view.
-
 fn draw_session_loading(
     frame: &mut Frame,
     area: Rect,
@@ -3576,6 +3575,7 @@ fn draw_pane(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_notepad(
     f: &mut Frame,
     app: &mut App,
@@ -4750,7 +4750,7 @@ struct DetailBuild {
     maps: Vec<crate::execution::LineMap>,
     sections: Vec<crate::execution::DetailSection>,
     pending: bool,
-    header_lines: Vec<String>,
+    header_lines: Vec<crate::session::document::SummaryHeaderLine>,
 }
 
 fn draw_detail_content(
@@ -5431,7 +5431,6 @@ fn draw_detail_content(
                                         s,
                                         view,
                                         action,
-                                        &palette,
                                         playback_for_detail,
                                         app.win.reveal_rate,
                                         &app.detail_settings,
@@ -5450,7 +5449,6 @@ fn draw_detail_content(
                                         s,
                                         view,
                                         group,
-                                        &palette,
                                         playback_for_detail,
                                         app.win.reveal_rate,
                                         &app.detail_settings,
@@ -5502,7 +5500,7 @@ fn draw_detail_content(
                                     .iter()
                                     .map(|g| format!("Coverage · {}", crate::execution::clean(g))),
                             )
-                            .map(|t| Line::styled(t, Style::new().fg(palette.muted)))
+                            .map(|t| crate::execution::styled_metric_line(&t))
                             .collect();
                             let count = summary.len();
                             lines.splice(0..0, summary);
@@ -5511,28 +5509,15 @@ fn draw_detail_content(
                         }
                     }
                     if let Some(metrics) = body_timing.as_ref() {
-                        lines.insert(
-                            0,
-                            Line::styled(metrics.clone(), Style::new().fg(palette.muted)),
-                        );
+                        lines.insert(0, crate::execution::styled_metric_line(metrics));
                         maps.insert(0, crate::execution::LineMap::synthetic());
                     }
                     if !in_context && round.is_none() {
-                        let color = app
-                            .session_colors
-                            .thresholds
-                            .color(crate::execution::heat_duration(view));
                         let rows = crate::execution::execution_timing(view);
                         progress_row = rows.len();
                         let timing: Vec<Line> = rows
                             .into_iter()
-                            .enumerate()
-                            .map(|(i, line)| {
-                                Line::styled(
-                                    line,
-                                    Style::new().fg(if i == 0 { color } else { palette.muted }),
-                                )
-                            })
+                            .map(|line| crate::execution::styled_metric_line(&line))
                             .collect();
                         let count = timing.len();
                         lines.splice(0..0, timing);
@@ -5563,7 +5548,7 @@ fn draw_detail_content(
                         };
                     let progress: Vec<Line> = progress
                         .into_iter()
-                        .map(|line| Line::styled(line, Style::new().fg(palette.muted)))
+                        .map(|line| Line::styled(line, DetailPalette::dim()))
                         .collect();
                     let count = progress.len();
                     lines.splice(progress_row..progress_row, progress);
@@ -5631,12 +5616,12 @@ fn draw_detail_content(
                 let mut lines: Vec<Line> = Vec::with_capacity(ev.output.len() + 1);
                 lines.push(Line::from(Span::styled(
                     format!("Model context · {} lines", ev.output.len()),
-                    Style::new().fg(app.theme.palette().muted).bg(bg),
+                    DetailPalette::dim().bg(bg),
                 )));
                 for l in &ev.output {
                     lines.push(Line::from(Span::styled(
                         l.clone(),
-                        Style::new().fg(Color::Rgb(198, 204, 218)).bg(bg),
+                        DetailPalette::body().bg(bg),
                     )));
                 }
                 lines
@@ -5690,43 +5675,38 @@ fn draw_detail_content(
         }
     }
 
+    #[allow(clippy::needless_late_init)]
     let fixed: u16;
     if is_round_target {
-        {
-            let buf = f.buffer_mut();
-            let mut yy = body.y;
-            for (index, line) in doc.header_lines.iter().enumerate() {
-                if yy >= body.bottom() {
-                    break;
-                }
-                let style = if index == 0 {
-                    Style::new()
-                        .fg(Color::Rgb(235, 238, 246))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().fg(Color::Rgb(205, 210, 220))
-                };
-                buf.set_stringn(body.x, yy, line, body.width as usize, style.bg(bg));
-                yy += 1;
+        let mut yy = body.y;
+        for line in doc.header_lines.iter() {
+            if yy >= body.bottom() {
+                break;
             }
-            if file.is_some() && yy < body.bottom() {
-                draw_detail_file_line(
-                    f,
-                    app.theme.palette(),
-                    pane,
-                    body,
-                    yy,
-                    bg,
-                    file.as_ref(),
-                    has_imported.then_some(pane),
-                    hits,
-                );
-                yy += 1;
+            let area = Rect::new(body.x, yy, body.width, 1);
+            let styled = crate::execution::styled_summary_header_line(line);
+            if styled.style.bg == Some(DetailPalette::ROUND_BG) {
+                f.buffer_mut()
+                    .set_style(area, Style::new().bg(DetailPalette::ROUND_BG));
             }
-            fixed = yy.saturating_sub(body.y).min(body.height);
+            f.render_widget(Paragraph::new(styled), area);
+            yy += 1;
         }
+        if file.is_some() && yy < body.bottom() {
+            draw_detail_file_line(
+                f,
+                body,
+                yy,
+                bg,
+                file.as_ref(),
+                has_imported.then_some(pane),
+                hits,
+            );
+            yy += 1;
+        }
+        fixed = yy.saturating_sub(body.y).min(body.height);
     } else if supplementary_target || turn_target.is_some() || execution_target.is_some() {
-        let buf = f.buffer_mut();
+        let area = Rect::new(body.x, body.y, body.width, 1);
         let label = if turn_target.is_some() {
             "Turn"
         } else if execution_target.is_some() {
@@ -5734,16 +5714,22 @@ fn draw_detail_content(
         } else {
             "Session"
         };
-        buf.set_stringn(
-            body.x,
-            body.y,
-            label,
-            body.width as usize,
-            Style::new()
-                .fg(Color::Rgb(235, 238, 246))
-                .add_modifier(Modifier::BOLD)
-                .bg(bg),
-        );
+        if turn_target.is_some() {
+            f.buffer_mut()
+                .set_style(area, Style::new().bg(DetailPalette::ROUND_BG));
+            f.render_widget(
+                Paragraph::new(Line::styled(label, DetailPalette::round_banner())),
+                area,
+            );
+        } else {
+            f.render_widget(
+                Paragraph::new(Line::styled(
+                    label,
+                    DetailPalette::summary_header().bg(bg),
+                )),
+                area,
+            );
+        }
         fixed = 1.min(body.height);
     } else {
         let buf = f.buffer_mut();
@@ -5753,18 +5739,18 @@ fn draw_detail_content(
             (number, Style::new().fg(status_color(st)).bold()),
             (
                 format!("{title}  "),
-                Style::new().fg(Color::Rgb(235, 238, 246)),
+                DetailPalette::body().add_modifier(Modifier::BOLD),
             ),
             (state, Style::new().fg(status_color(st))),
             (
                 spend,
                 if tokens.is_some_and(|n| n > crate::data::EXPENSIVE_TOKENS) {
-                    Style::new().fg(Color::Rgb(255, 232, 120)).bold()
+                    DetailPalette::pink()
                 } else {
-                    Style::new().fg(Color::Rgb(205, 210, 220))
+                    DetailPalette::body()
                 },
             ),
-            (timing, Style::new().fg(palette.muted)),
+            (timing, DetailPalette::dim()),
         ];
         for (text, style) in head {
             if x >= body.right() {
@@ -5777,12 +5763,9 @@ fn draw_detail_content(
         // The file link is drawn by hand so it can carry an OSC 8 hyperlink after the frame.
         if body.height >= 3 {
             let y2 = y + 1;
-            let palette = app.theme.palette();
             if (!has_imported && !supplementary_target) || file.is_some() {
                 draw_detail_file_line(
                     f,
-                    palette,
-                    pane,
                     body,
                     y2,
                     bg,
@@ -6014,8 +5997,6 @@ fn draw_flow_detail(
 
 fn draw_detail_file_line(
     f: &mut Frame,
-    palette: Palette,
-    pane: crate::bsp::PaneId,
     area: Rect,
     y: u16,
     bg: Color,
@@ -6030,7 +6011,7 @@ fn draw_detail_file_line(
             y,
             "file ",
             area.width as usize,
-            Style::new().fg(palette.muted).bg(bg),
+            Style::new().fg(DetailPalette::DIM).bg(bg),
         )
         .0;
     if let Some(path) = file {
@@ -6040,14 +6021,14 @@ fn draw_detail_file_line(
             let text = shorten(&full, room.min(56));
             if text != "…" {
                 let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
-                buf.set_stringn(x + 1, y, "↗", 1, Style::new().fg(palette.link).bg(bg));
+                buf.set_stringn(x + 1, y, "↗", 1, Style::new().fg(DetailPalette::BLUE).bg(bg));
                 buf.set_stringn(
                     x + 2,
                     y,
                     &text,
                     room,
                     Style::new()
-                        .fg(palette.link)
+                        .fg(DetailPalette::BLUE)
                         .bg(bg)
                         .add_modifier(Modifier::UNDERLINED),
                 );
@@ -6059,7 +6040,7 @@ fn draw_detail_file_line(
                 });
             }
         } else {
-            buf.set_stringn(x, y, "…", 1, Style::new().fg(palette.link).bg(bg));
+            buf.set_stringn(x, y, "…", 1, Style::new().fg(DetailPalette::BLUE).bg(bg));
         }
     } else {
         buf.set_stringn(
@@ -6067,10 +6048,9 @@ fn draw_detail_file_line(
             y,
             "(none)",
             area.width.saturating_sub(x.saturating_sub(area.x)) as usize,
-            Style::new().fg(palette.muted).bg(bg),
+            Style::new().fg(DetailPalette::DIM).bg(bg),
         );
     }
-    let _ = pane;
 }
 
 fn append_metadata_section(
@@ -6078,7 +6058,7 @@ fn append_metadata_section(
     sections: &mut Vec<crate::execution::DetailSection>,
     app: &App,
     pane: crate::bsp::PaneId,
-    palette: &Palette,
+    _palette: &Palette,
     metadata: impl FnOnce() -> Vec<Line<'static>>,
 ) {
     use crate::detail_settings::{SectionKind, SectionState};
@@ -6100,7 +6080,7 @@ fn append_metadata_section(
     let header_line = lines.len();
     lines.push(Line::styled(
         format!("{} Metadata", if expanded { "▾" } else { "▸" }),
-        Style::new().fg(palette.accent).add_modifier(Modifier::BOLD),
+        DetailPalette::summary_header(),
     ));
     sections.push(crate::execution::DetailSection {
         key: App::METADATA_SECTION_KEY.to_owned(),
@@ -6115,7 +6095,17 @@ fn append_metadata_section(
         {
             metadata_lines.remove(0);
         }
-        lines.extend(metadata_lines);
+        for mut line in metadata_lines {
+            if line.style.fg.is_none() {
+                line.style = line.style.fg(DetailPalette::BODY);
+            }
+            for span in &mut line.spans {
+                if span.style.fg.is_none() {
+                    span.style = span.style.fg(DetailPalette::BODY);
+                }
+            }
+            lines.push(line);
+        }
     }
 }
 
@@ -6237,6 +6227,14 @@ fn paint_detail_document(
         };
         let y = out.y.saturating_add(row_offset);
         let line = &doc.lines[index];
+        if let Some(line_bg) = line.style.bg {
+            if line_bg != bg {
+                buf.set_style(
+                    Rect::new(out.x, y, out.width, 1),
+                    Style::new().bg(line_bg),
+                );
+            }
+        }
         let map = doc.maps.get(index);
         let highlighted = map.is_some_and(|map| {
             !highlights.is_empty()
@@ -6261,6 +6259,7 @@ fn paint_detail_document(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_detail_text(
     f: &mut Frame,
     (viewport_state, palette): (&mut crate::app::TextViewport, Palette),
@@ -6713,6 +6712,7 @@ struct BottomStatusSegment {
     title: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_session_bottom_status(
     f: &mut Frame,
     app: &App,

@@ -3100,6 +3100,8 @@ mod content_access_tests;
 #[cfg(test)]
 mod detached_tests;
 #[cfg(test)]
+mod detail_restyle_tests;
+#[cfg(test)]
 mod detail_settings_tests;
 #[cfg(test)]
 mod detail_tests;

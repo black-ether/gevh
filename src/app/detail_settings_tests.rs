@@ -190,9 +190,11 @@ fn session_bottom_bar_uses_recorded_start_and_duration_without_fabrication() {
         assert!(!bottom.contains(removed), "{removed} in {bottom}");
     }
 
-    let mut missing = crate::session::Session::default();
-    missing.source = "codex:missing-timestamps".into();
-    missing.session_id = Some("missing-id".into());
+    let missing = crate::session::Session {
+        source: "codex:missing-timestamps".into(),
+        session_id: Some("missing-id".into()),
+        ..Default::default()
+    };
     let mut app = App::from_session(missing);
     let (_terminal, rows) = frame_rows(&mut app, 120, 24);
     let bottom = rows.last().unwrap();
@@ -277,9 +279,11 @@ fn session_identifier_copies_recording_path_for_adapters_live_and_no_path() {
         Some(codex.to_string_lossy().as_ref())
     );
 
-    let mut no_path = crate::session::Session::default();
-    no_path.source = "memory".into();
-    no_path.session_id = Some("plain-session".into());
+    let no_path = crate::session::Session {
+        source: "memory".into(),
+        session_id: Some("plain-session".into()),
+        ..Default::default()
+    };
     let mut app = App::from_session(no_path);
     let mut terminal = Terminal::new(TestBackend::new(160, 24)).unwrap();
     terminal.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
@@ -396,7 +400,7 @@ fn detail_settings_popup_keyboard_mouse_persistence_reset_and_sections() {
     key(&mut app, KeyCode::Esc);
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
-    assert!(screen.contains("▸ User"), "{screen}");
+    assert!(screen.contains("▸ \u{f007} User"), "{screen}");
     assert!(!screen.contains("example 8"), "{screen}");
     click(&mut app, gear);
     frame(&mut app, &mut terminal);
@@ -408,7 +412,7 @@ fn detail_settings_popup_keyboard_mouse_persistence_reset_and_sections() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("▾ User") && screen.contains("example 8"),
+        screen.contains("▾ \u{f007} User") && screen.contains("example 8"),
         "{screen}"
     );
     let prefs = app.appearance_preferences();
@@ -426,7 +430,7 @@ fn detail_settings_popup_keyboard_mouse_persistence_reset_and_sections() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("▸ User") && !screen.contains("example 8"),
+        screen.contains("▸ \u{f007} User") && !screen.contains("example 8"),
         "{screen}"
     );
     assert_eq!(app.appearance_preferences(), prefs);
@@ -440,7 +444,7 @@ fn detail_settings_popup_keyboard_mouse_persistence_reset_and_sections() {
     frame(&mut app, &mut terminal);
     let screen = body_text(&app, &terminal, detail);
     assert!(
-        screen.contains("▾ User") && screen.contains("example 8"),
+        screen.contains("▾ \u{f007} User") && screen.contains("example 8"),
         "{screen}"
     );
 
