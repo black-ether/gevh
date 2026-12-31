@@ -84,7 +84,7 @@ Schedule built at load (`src/session/playback.rs:164-198`): first record at 0, e
 
 ## Left over
 
-- Owner checks that would settle the live-side hypothesis: (a) ai.toml contains `log_dir` or a quoted-backslash line; (b) `appearance.conf` contains `timeline=false`; (c) live gev was run inside a gevh shell tab or an external terminal; (d) after reopen, Session tab showed demo/empty vs the previous session.
+- Owner checks, run 2026-12-31 17:57 +0800 on Windows: ai.toml exists, only `log_dir` matches are comment lines 136/142 (excluded by `configured()`, `src/pty.rs:115-118`), no quoted-backslash line, `GEV_AI_LOG_DIR` env empty — **ai.toml gate not tripped**. Both appearance.conf locations: `timeline=true`, `monitor_gev=true`, `monitor_codex=true` — **preference causes ruled out**. Remaining live-side candidates: gev run outside a gevh shell tab, reopen baseline/layout semantics, completion pruning, duplicate-registration asymmetry. Still open: (c) live gev inside a gevh shell tab or external terminal; (d) after reopen, Session tab showed demo/empty vs the previous session.
 - Windows behaviour unverified from this Linux VM.
 
 ## Original prompt
