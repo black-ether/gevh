@@ -1,8 +1,8 @@
 Agent: pi (DeepSeek-V4.1-Flash-1214)
 Start time: 2026-12-31 11:54 +0800
-End time:
+End time: 2026-12-31 12:09 +0800
 
-- Outcome:
+- Outcome: Done — placeholder Provider/Model/Profile bottom-bar dropdowns removed after verifying they were unused; cached checkout label moved from the header right side to the bottom-bar left slot with status after it and header metrics reclaiming full width; focused and full unit tests pass; no new clippy diagnostics on changed lines; final tree clean.
 
 ## Requirements checklist
 
@@ -33,6 +33,7 @@ End time:
 - `src/app/input_key.rs`, `src/app/input_mouse.rs`, `src/app/notepad.rs`: removed bottom-menu key dispatch, mouse open/row selection/dismissal, and notepad gating.
 - `src/ui.rs`: removed dropdown drawing/popup and header Git reservation; added left-aligned bottom-bar Git label using existing `git_checkout_label` and cached `app.git_repository`; kept feedback/error/toggle paths intact; passed the post-label `x` to session status.
 - Tests updated in `src/ui.rs`, `src/app/playback_tests.rs`, `src/app/repository_metadata_tests.rs`, and `src/app/session_metadata_tests.rs`; deterministic checkout fixtures avoid environment dependence.
+- Implementation commit: `c3b8517` (`feat: move git checkout label into bottom bar`); closing record/archive commit follows.
 
 ## Verification
 
