@@ -116,8 +116,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // Each pane records its own hit rectangles before the dividers are drawn. A zoomed pane is
     // the only pane drawn, so every hit rectangle describes the maximized view.
     let zoomed = app.zoomed();
-    for p in app.pane_areas(tree_area) {
-        let focused = p.id == app.win.layout.focus();
+    let panes = app.pane_areas(tree_area);
+    let focused_id = app.win.layout.focus();
+    for p in &panes {
+        let focused = p.id == focused_id;
         draw_pane(frame, app, p.id, p.area, focused, &mut hits);
     }
     // Split lines still exist in the tree; they are simply not on screen while zoomed.
@@ -125,24 +127,28 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Some(_) => Vec::new(),
         None => app.win.layout.dividers(tree_area),
     };
-    for d in &hits.dividers {
-        // The line itself: a dim rule, brighter while it is being dragged.
-        let style = Style::new().fg(palette.muted).bg(palette.background);
-        frame
-            .buffer_mut()
-            .set_style(d.line, Style::new().bg(palette.background));
-        for x in d.line.x..d.line.x + d.line.width {
-            frame.buffer_mut().set_stringn(
-                x,
-                d.line.y,
-                if d.dir == crate::bsp::Dir::Horizontal {
-                    "│"
-                } else {
-                    "─"
-                },
-                1,
-                style,
-            );
+    if app.border_style == crate::appearance::BorderStyle::Modern {
+        draw_modern_separators(frame, app, &panes, &hits.dividers, &palette);
+    } else {
+        for d in &hits.dividers {
+            // The line itself: a dim rule, brighter while it is being dragged.
+            let style = Style::new().fg(palette.muted).bg(palette.background);
+            frame
+                .buffer_mut()
+                .set_style(d.line, Style::new().bg(palette.background));
+            for x in d.line.x..d.line.x + d.line.width {
+                frame.buffer_mut().set_stringn(
+                    x,
+                    d.line.y,
+                    if d.dir == crate::bsp::Dir::Horizontal {
+                        "│"
+                    } else {
+                        "─"
+                    },
+                    1,
+                    style,
+                );
+            }
         }
     }
     if zoomed.is_some() {
@@ -2921,6 +2927,138 @@ fn st_label(st: Status) -> &'static str {
     }
 }
 
+fn palette_border_color(pane_bg: Color, focused: bool, palette: &Palette) -> Color {
+    match (is_light(pane_bg), focused) {
+        (true, true) => Color::Rgb(40, 46, 62),
+        (true, false) => Color::Rgb(112, 119, 134),
+        (false, true) => palette.border,
+        (false, false) => palette.raised,
+    }
+}
+
+fn pane_border_color(app: &App, pane_bg: Color, focused: bool, palette: &Palette) -> Color {
+    let palette_fg = palette_border_color(pane_bg, focused, palette);
+    if focused {
+        app.border_focused_color.unwrap_or(palette_fg)
+    } else {
+        app.border_unfocused_color.unwrap_or(palette_fg)
+    }
+}
+
+fn pane_background(app: &App, id: crate::bsp::PaneId, palette: &Palette) -> Color {
+    let kind = app.kind_in(id);
+    if matches!(
+        kind,
+        crate::app::pane::Kind::Wall | crate::app::pane::Kind::SessionTab(_)
+    ) {
+        app.session_colors.background().unwrap_or(palette.surface)
+    } else {
+        palette.background
+    }
+}
+
+fn cell_on_pane_perimeter(rect: Rect, x: u16, y: u16) -> bool {
+    if rect.width == 0 || rect.height == 0 {
+        return false;
+    }
+    let left = rect.x.saturating_sub(1);
+    let right = rect.right();
+    let top = rect.y.saturating_sub(1);
+    let bottom = rect.bottom();
+    let vertical = (x == right || (rect.x > 0 && x == left)) && y >= top && y <= bottom;
+    let horizontal = (y == bottom || (rect.y > 0 && y == top)) && x >= left && x <= right;
+    vertical || horizontal
+}
+
+fn separator_glyph(up: bool, down: bool, left: bool, right: bool) -> &'static str {
+    match (up, down, left, right) {
+        (true, true, true, true) => "┼",
+        (true, true, false, true) => "├",
+        (true, true, true, false) => "┤",
+        (true, false, true, true) => "┴",
+        (false, true, true, true) => "┬",
+        (true, false, false, true) => "└",
+        (true, false, true, false) => "┘",
+        (false, true, false, true) => "┌",
+        (false, true, true, false) => "┐",
+        (true, true, _, _) => "│",
+        (_, _, true, true) => "─",
+        (true, _, _, _) | (_, true, _, _) => "│",
+        (_, _, true, _) | (_, _, _, true) => "─",
+        _ => " ",
+    }
+}
+
+/// Modern split panes have no pane box. The divider cells become a single-cell separator grid
+/// with junctions; the focused pane's perimeter wins shared cells and uses the focused color.
+fn draw_modern_separators(
+    f: &mut Frame,
+    app: &App,
+    panes: &[crate::bsp::Pane],
+    dividers: &[crate::bsp::Divider],
+    palette: &Palette,
+) {
+    use std::collections::{HashMap, HashSet};
+
+    let mut cells = HashSet::new();
+    for divider in dividers {
+        for y in divider.line.y..divider.line.bottom() {
+            for x in divider.line.x..divider.line.right() {
+                cells.insert((x, y));
+            }
+        }
+    }
+    if cells.is_empty() {
+        return;
+    }
+    let colors: HashMap<crate::bsp::PaneId, (Color, Color)> = panes
+        .iter()
+        .map(|pane| {
+            let bg = pane_background(app, pane.id, palette);
+            (
+                pane.id,
+                (
+                    pane_border_color(app, bg, true, palette),
+                    pane_border_color(app, bg, false, palette),
+                ),
+            )
+        })
+        .collect();
+    let focused_id = app.win.layout.focus();
+    let focused_rect = panes
+        .iter()
+        .find(|pane| pane.id == focused_id)
+        .map(|pane| pane.area);
+    let focused_fg = colors.get(&focused_id).map_or_else(
+        || pane_border_color(app, palette.background, true, palette),
+        |color| color.0,
+    );
+    let fallback_unfocused = pane_border_color(app, palette.background, false, palette);
+    for &(x, y) in &cells {
+        let up = y.checked_sub(1).is_some_and(|ny| cells.contains(&(x, ny)));
+        let down = y.checked_add(1).is_some_and(|ny| cells.contains(&(x, ny)));
+        let left = x.checked_sub(1).is_some_and(|nx| cells.contains(&(nx, y)));
+        let right = x.checked_add(1).is_some_and(|nx| cells.contains(&(nx, y)));
+        let fg = if focused_rect.is_some_and(|rect| cell_on_pane_perimeter(rect, x, y)) {
+            focused_fg
+        } else {
+            panes
+                .iter()
+                .filter(|pane| pane.id != focused_id)
+                .find(|pane| cell_on_pane_perimeter(pane.area, x, y))
+                .and_then(|pane| colors.get(&pane.id))
+                .map_or(fallback_unfocused, |color| color.1)
+        };
+        f.buffer_mut().set_stringn(
+            x,
+            y,
+            separator_glyph(up, down, left, right),
+            1,
+            Style::new().fg(fg).bg(palette.background),
+        );
+    }
+}
+
 /// Marks a maximized pane on its top border, so the zoomed view is never mistaken for a
 /// single-pane workspace.
 fn draw_zoom_badge(f: &mut Frame, area: Rect, palette: &Palette) {
@@ -2970,28 +3108,21 @@ fn draw_pane(
         term_bg
     };
     let light_pane = is_light(pane_bg);
-    let palette_border_fg = match (light_pane, focused) {
-        (true, true) => Color::Rgb(40, 46, 62),
-        (true, false) => Color::Rgb(112, 119, 134),
-        (false, true) => palette.border,
-        (false, false) => palette.raised,
-    };
-    let border_fg = if focused {
-        app.border_focused_color.unwrap_or(palette_border_fg)
+    let palette_border_fg = palette_border_color(pane_bg, focused, &palette);
+    let border_fg = pane_border_color(app, pane_bg, focused, &palette);
+    let inner = if app.border_style == crate::appearance::BorderStyle::Modern {
+        f.buffer_mut().set_style(area, Style::new().bg(pane_bg));
+        area
     } else {
-        app.border_unfocused_color.unwrap_or(palette_border_fg)
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(border_fg))
+            .style(Style::new().bg(pane_bg));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        inner
     };
-    let border_type = match app.border_style {
-        crate::appearance::BorderStyle::Vintage => BorderType::Rounded,
-        crate::appearance::BorderStyle::Modern => BorderType::Plain,
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(border_type)
-        .border_style(Style::new().fg(border_fg))
-        .style(Style::new().bg(pane_bg));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
 
     let view = app.session_view(id);
     if inner.is_empty() {
@@ -7612,10 +7743,14 @@ mod tests {
         press(&mut app, KeyCode::Esc);
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let pane = app.hits.pane_rects[0].1;
-        assert_eq!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "┌");
+        assert_ne!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "┌");
+        assert_ne!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "╭");
         press(&mut app, KeyCode::F(12));
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.border_style, crate::appearance::BorderStyle::Vintage);
+        press(&mut app, KeyCode::Esc);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "╭");
     }
 
     #[test]
@@ -7974,21 +8109,44 @@ mod tests {
         assert_eq!(unfocused_fg, palette.raised);
         assert_ne!(focused_fg, unfocused_fg);
 
-        app.border_style = BorderStyle::Modern;
-        let (focused_corner, unfocused_corner, _, _) = corners(&mut app, &mut terminal);
-        assert_eq!(focused_corner, '┌');
-        assert_eq!(unfocused_corner, '┌');
-
         let focused_color = Color::Rgb(1, 2, 3);
         let unfocused_color = Color::Rgb(4, 5, 6);
-        for style in [BorderStyle::Vintage, BorderStyle::Modern] {
-            app.border_style = style;
-            app.border_focused_color = Some(focused_color);
-            app.border_unfocused_color = Some(unfocused_color);
-            let (_, _, focused_fg, unfocused_fg) = corners(&mut app, &mut terminal);
-            assert_eq!(focused_fg, focused_color);
-            assert_eq!(unfocused_fg, unfocused_color);
-        }
+        app.border_focused_color = Some(focused_color);
+        app.border_unfocused_color = Some(unfocused_color);
+        let (_, _, focused_fg, unfocused_fg) = corners(&mut app, &mut terminal);
+        assert_eq!(focused_fg, focused_color);
+        assert_eq!(unfocused_fg, unfocused_color);
+
+        app.border_style = BorderStyle::Modern;
+        app.border_focused_color = None;
+        app.border_unfocused_color = None;
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let focused_id = app.win.layout.focus();
+        let panes = app.hits.pane_rects.clone();
+        let focused = panes.iter().find(|(id, _)| *id == focused_id).unwrap().1;
+        let unfocused = panes.iter().find(|(id, _)| *id != focused_id).unwrap().1;
+        let buffer = terminal.backend().buffer();
+        assert_ne!(buffer[(focused.x, focused.y)].symbol(), "┌");
+        assert_ne!(buffer[(focused.x, focused.y)].symbol(), "╭");
+        assert_ne!(buffer[(unfocused.x, unfocused.y)].symbol(), "┌");
+        assert_ne!(buffer[(unfocused.x, unfocused.y)].symbol(), "╭");
+        let divider = app.hits.dividers[0].line;
+        let (sx, sy) = (divider.x, divider.y + divider.height / 2);
+        assert_eq!(
+            buffer[(sx, sy)].symbol(),
+            if app.hits.dividers[0].dir == crate::bsp::Dir::Horizontal {
+                "│"
+            } else {
+                "─"
+            }
+        );
+        assert_eq!(buffer[(sx, sy)].fg, palette.border);
+
+        app.border_focused_color = Some(focused_color);
+        app.border_unfocused_color = Some(unfocused_color);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(sx, sy)].fg, focused_color);
 
         app.border_style = BorderStyle::Vintage;
         app.border_focused_color = None;
@@ -8013,5 +8171,86 @@ mod tests {
         let (_, _, focused_fg, unfocused_fg) = corners(&mut app, &mut terminal);
         assert_eq!(focused_fg, focused_color);
         assert_eq!(unfocused_fg, unfocused_color);
+    }
+
+    #[test]
+    fn modern_separators_use_junctions_and_focused_perimeter_color() {
+        use crate::appearance::BorderStyle;
+        use crate::bsp::Dir;
+
+        let mut app = App::new();
+        app.split_focused_layout(Dir::Horizontal, 0.5).unwrap();
+        app.split_focused_layout(Dir::Vertical, 0.5).unwrap();
+        let wall = 0;
+        app.win.layout.set_focus(wall);
+        app.split_focused_layout(Dir::Vertical, 0.5).unwrap();
+        app.win.layout.set_focus(wall);
+        app.border_style = BorderStyle::Modern;
+        let palette = app.theme.palette();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let panes = app.hits.pane_rects.clone();
+        assert_eq!(panes.len(), 4);
+        let focused = panes.iter().find(|(id, _)| *id == wall).unwrap().1;
+        let junction = (focused.right(), focused.bottom());
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[junction].symbol(), "┼");
+        assert_eq!(buffer[junction].fg, palette.border);
+        assert_eq!(buffer[(focused.right(), focused.y)].symbol(), "│");
+        assert_eq!(buffer[(focused.right(), focused.y)].fg, palette.border);
+        assert_eq!(buffer[(focused.x, focused.bottom())].symbol(), "─");
+        assert_eq!(buffer[(focused.x, focused.bottom())].fg, palette.border);
+        let below = (focused.right(), focused.bottom() + 1);
+        assert_eq!(buffer[below].symbol(), "│");
+        assert_eq!(buffer[below].fg, palette.raised);
+        let right = (focused.right() + 1, focused.bottom());
+        assert_eq!(buffer[right].symbol(), "─");
+        assert_eq!(buffer[right].fg, palette.raised);
+
+        let focused_color = Color::Rgb(1, 2, 3);
+        let unfocused_color = Color::Rgb(4, 5, 6);
+        app.border_focused_color = Some(focused_color);
+        app.border_unfocused_color = Some(unfocused_color);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[junction].fg, focused_color);
+        assert_eq!(buffer[(focused.right(), focused.y)].fg, focused_color);
+        assert_eq!(buffer[(focused.x, focused.bottom())].fg, focused_color);
+        assert_eq!(buffer[below].fg, unfocused_color);
+        assert_eq!(buffer[right].fg, unfocused_color);
+    }
+
+    #[test]
+    fn modern_pane_expands_without_box_and_zoom_badge_overlays_tab_row() {
+        use crate::appearance::BorderStyle;
+
+        let mut app = App::new();
+        app.border_style = BorderStyle::Modern;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let pane = app.hits.pane_rects[0].1;
+        let body = app.hits.bodies[0].2;
+        assert_eq!(
+            body,
+            Rect::new(pane.x, pane.y + 1, pane.width, pane.height - 1)
+        );
+        assert!(app.hits.dividers.is_empty());
+        for (_, _, rect) in &app.hits.tabs {
+            assert_eq!(rect.y, pane.y);
+        }
+        for (_, rect) in &app.hits.add_session_tabs {
+            assert_eq!(rect.y, pane.y);
+        }
+
+        app.apply_built_in_layout(1);
+        app.toggle_zoom();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let tree = app.hits.tree.unwrap().0;
+        assert!(app.hits.dividers.is_empty());
+        let row: String = (tree.x..tree.right())
+            .map(|x| terminal.backend().buffer()[(x, tree.y)].symbol())
+            .collect();
+        assert!(row.contains(" ZOOM "), "{row}");
+        assert!(app.hits.tabs.iter().any(|(_, _, rect)| rect.y == tree.y));
     }
 }
