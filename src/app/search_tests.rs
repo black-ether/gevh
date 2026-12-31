@@ -700,7 +700,7 @@ fn search_playback_does_not_expose_future_or_unrevealed_content() {
     let now = Instant::now();
     app.control_at(crate::session::playback::PlaybackAction::Toggle, now);
     play_to(&mut app, now + Duration::from_millis(650));
-    assert!(app.wall_ids().len() >= 1);
+    assert!(!app.wall_ids().is_empty());
     assert!(app.snapshot().unwrap().raw_records.len() >= 3);
     open_search(&mut app);
     assert_eq!(
@@ -836,6 +836,77 @@ fn search_finds_native_gev_reasoning_commands_results_and_file_changes() {
         assert!(
             !found.is_empty(),
             "native {fixture} search {query:?} returned no results"
+        );
+    }
+}
+
+#[test]
+fn search_and_selection_follow_reflowed_thinking_prose() {
+    let prose = "first prose line\nsecond-line-token continues here\n\nclosing paragraph";
+    let session = codex_rows(&[
+        json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"question"}}),
+        json!({"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"reasoning","response_id":"r1","summary":[{"type":"summary_text","text":prose}]}}),
+        json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
+    ]);
+    for flow in [false, true] {
+        let mut app = App::from_session(session.clone());
+        app.detail_settings.flow = flow;
+        let detail = split_detail(&mut app);
+        app.view_mut().sel = Some(0);
+        let mut terminal = Terminal::new(TestBackend::new(160, 30)).unwrap();
+        frame(&mut app, &mut terminal);
+        let screen = content_text(&app, &terminal, detail);
+        assert!(
+            screen.contains("first prose line second-line-token continues here"),
+            "flow={flow}: {screen}"
+        );
+        assert!(screen.contains("closing paragraph"), "flow={flow}: {screen}");
+
+        app.win.layout.set_focus(detail);
+        open_search(&mut app);
+        submit_search(&mut app, "second-line-token");
+        assert_eq!(results(&app).len(), 1, "flow={flow}");
+        frame(&mut app, &mut terminal);
+        let token = find_text(&app, &terminal, detail, "second-line-token", 0)
+            .unwrap_or_else(|| panic!("flow={flow}: reflowed token not visible"));
+        assert_eq!(
+            cell_style(&terminal, token).1,
+            app.theme.palette().accent,
+            "flow={flow}: reflowed search highlight"
+        );
+        app.close_session_search();
+        frame(&mut app, &mut terminal);
+
+        let start = find_text(&app, &terminal, detail, "second-line-token", 0)
+            .unwrap_or_else(|| panic!("flow={flow}: reflowed paragraph start not visible"));
+        let end = find_text(&app, &terminal, detail, "continues here", 0)
+            .unwrap_or_else(|| panic!("flow={flow}: reflowed paragraph end not visible"));
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            start.0,
+            start.1,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            end.0 + "continues here".len() as u16 - 1,
+            end.1,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            end.0 + "continues here".len() as u16 - 1,
+            end.1,
+        );
+        frame(&mut app, &mut terminal);
+        let copied = app.take_selection_copy().unwrap_or_else(|| {
+            panic!("flow={flow}: selection copy unavailable")
+        });
+        assert_eq!(
+            copied, "second-line-token continues here",
+            "flow={flow}"
         );
     }
 }

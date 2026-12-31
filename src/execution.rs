@@ -1525,6 +1525,182 @@ fn line_char_count(line: &Line<'_>) -> usize {
         .sum()
 }
 
+fn fence_marker(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let marker = trimmed.chars().next()?;
+    if marker != '`' && marker != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&ch| ch == marker).count();
+    (count >= 3).then_some((marker, count))
+}
+
+fn closes_fence(line: &str, (marker, length): (char, usize)) -> bool {
+    let trimmed = line.trim_start();
+    let count = trimmed.chars().take_while(|&ch| ch == marker).count();
+    count >= length && trimmed.chars().skip(count).all(char::is_whitespace)
+}
+
+fn is_list_line(line: &str) -> bool {
+    let mut chars = line.chars();
+    match chars.next() {
+        Some('-' | '*' | '+') => chars.next().is_none_or(char::is_whitespace),
+        Some(first) if first.is_ascii_digit() => {
+            let mut digits = 1usize;
+            for ch in chars.by_ref() {
+                if ch.is_ascii_digit() && digits < 9 {
+                    digits += 1;
+                } else if matches!(ch, '.' | ')') {
+                    return chars.next().is_none_or(char::is_whitespace);
+                } else {
+                    return false;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let hashes = trimmed.chars().take_while(|&ch| ch == '#').count();
+    (1..=6).contains(&hashes) && trimmed.chars().nth(hashes).is_none_or(char::is_whitespace)
+}
+
+fn is_horizontal_rule(line: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if !matches!(ch, '-' | '*' | '_' | '=') {
+            return false;
+        }
+        if marker.is_some_and(|known| known != ch) {
+            return false;
+        }
+        marker = Some(ch);
+        count += 1;
+    }
+    count >= 3
+}
+
+fn is_structural_prose_line(line: &str) -> bool {
+    if line.trim().is_empty() {
+        return true;
+    }
+    if line.starts_with("  ") || line.starts_with('\t') {
+        return true;
+    }
+    let trimmed = line.trim_start();
+    is_atx_heading(line)
+        || is_list_line(trimmed)
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('|')
+        || is_horizontal_rule(trimmed)
+}
+
+struct ProseLine {
+    text: String,
+    map: Vec<Option<usize>>,
+    break_after: usize,
+}
+
+fn trim_mapped_line(
+    text: String,
+    map: Vec<Option<usize>>,
+    trim_start: bool,
+    trim_end: bool,
+) -> (String, Vec<Option<usize>>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+    let mut end = chars.len();
+    if trim_start {
+        while start < end && chars[start].is_whitespace() {
+            start += 1;
+        }
+    }
+    if trim_end {
+        while end > start && chars[end - 1].is_whitespace() {
+            end -= 1;
+        }
+    }
+    if start == 0 && end == chars.len() {
+        return (text, map);
+    }
+    let trimmed: String = chars[start..end].iter().collect();
+    let trimmed_map = map.get(start..end).unwrap_or_default().to_vec();
+    (trimmed, trimmed_map)
+}
+
+fn flush_prose_paragraph(
+    out: &mut Vec<(String, Vec<Option<usize>>)>,
+    paragraph: &mut Vec<ProseLine>,
+) {
+    if paragraph.is_empty() {
+        return;
+    }
+    if paragraph.len() == 1 {
+        let line = paragraph.pop().expect("nonempty paragraph");
+        out.push((line.text, line.map));
+        return;
+    }
+    let lines = std::mem::take(paragraph);
+    let count = lines.len();
+    let mut joined = String::new();
+    let mut map = Vec::new();
+    let mut previous_break = 0usize;
+    for (index, line) in lines.into_iter().enumerate() {
+        let break_after = line.break_after;
+        let (text, line_map) = trim_mapped_line(line.text, line.map, index > 0, index + 1 < count);
+        if index > 0 && !joined.is_empty() && !text.is_empty() {
+            joined.push(' ');
+            map.push(Some(previous_break));
+        }
+        joined.push_str(&text);
+        map.extend(line_map);
+        previous_break = break_after;
+    }
+    out.push((joined, map));
+}
+
+fn reflow_prose_lines(text: &str, base: usize) -> Vec<(String, Vec<Option<usize>>)> {
+    let mut out = Vec::new();
+    let mut paragraph: Vec<ProseLine> = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    for (offset, raw_line) in source_lines(text) {
+        let (cleaned, map) = clean_mapped(raw_line, base + offset);
+        let break_after = base + offset + raw_line.chars().count();
+        if let Some(marker) = fence {
+            if closes_fence(raw_line, marker) {
+                fence = None;
+            }
+            out.push((cleaned, map));
+            continue;
+        }
+        if let Some(marker) = fence_marker(raw_line) {
+            flush_prose_paragraph(&mut out, &mut paragraph);
+            fence = Some(marker);
+            out.push((cleaned, map));
+            continue;
+        }
+        if is_structural_prose_line(raw_line) {
+            flush_prose_paragraph(&mut out, &mut paragraph);
+            out.push((cleaned, map));
+            continue;
+        }
+        paragraph.push(ProseLine {
+            text: cleaned,
+            map,
+            break_after,
+        });
+    }
+    flush_prose_paragraph(&mut out, &mut paragraph);
+    out
+}
+
 fn map_rendered_lines_to_source(
     lines: &[Line<'static>],
     source: &str,
@@ -2126,6 +2302,12 @@ impl Body<'_> {
         }
     }
 
+    fn prose_with_base_styled(&mut self, text: &str, base: usize, style: Style) {
+        for (line, map) in reflow_prose_lines(text, base) {
+            self.push_line(Line::from(Span::styled(line, style)), map);
+        }
+    }
+
     fn plain_with_base(&mut self, text: &str, base: usize) {
         self.plain_with_base_styled(text, base, DetailPalette::body());
     }
@@ -2295,7 +2477,14 @@ impl Body<'_> {
             let start = self.lines.len();
             let mut base = 0usize;
             for part in parts {
-                if user {
+                if narration {
+                    let style = if user {
+                        DetailPalette::user_body()
+                    } else {
+                        DetailPalette::body()
+                    };
+                    self.prose_with_base_styled(part, base, style);
+                } else if user {
                     self.plain_with_base_styled(part, base, DetailPalette::user_body());
                 } else {
                     self.plain_with_base(part, base);
@@ -2346,7 +2535,13 @@ impl Body<'_> {
             }
             document::BlockKind::Metrics(text) => self.metrics(text.clone()),
             document::BlockKind::Field { key, value, .. } => self.field(key, value),
-            document::BlockKind::Text(text) => self.plain(text),
+            document::BlockKind::Text(text) => {
+                if self.current_section_kind == Some(SectionKind::Thinking) {
+                    self.prose_with_base_styled(text, 0, DetailPalette::body());
+                } else {
+                    self.plain(text);
+                }
+            }
             document::BlockKind::Message { role, parts } => {
                 let source = source.unwrap_or_default();
                 self.message(*role, parts, &source);
@@ -4529,5 +4724,146 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert!(text.contains("Duration · 0 ms · Recorded") && text.contains("Tokens · 0 input"));
+    }
+    #[test]
+    fn prose_reflow_joins_soft_breaks_and_preserves_structure_and_maps() {
+        use crate::detail_settings::SectionKind;
+        let source = "first line wraps\nonto second line\n\nsecond paragraph\ncontinues here\n\n# Heading\n\n- item one\n  indented continuation\n- item two\n\n```rust\nfn main() {\n    body();\n}\n```\n\nclosing prose\nline stays joined";
+        let block = 7usize;
+        let mut body = Body {
+            lines: Vec::new(),
+            maps: Vec::new(),
+            reveal: None,
+            focused_section: None,
+            sections: Vec::new(),
+            current_block: usize::MAX,
+            current_section_kind: Some(SectionKind::Thinking),
+        };
+        body.block(&document::BlockKind::Text(source.to_owned()), block);
+        let texts: Vec<String> = body.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            texts,
+            [
+                "first line wraps onto second line",
+                "",
+                "second paragraph continues here",
+                "",
+                "# Heading",
+                "",
+                "- item one",
+                "  indented continuation",
+                "- item two",
+                "",
+                "```rust",
+                "fn main() {",
+                "    body();",
+                "}",
+                "```",
+                "",
+                "closing prose line stays joined",
+            ]
+        );
+
+        let source_offset = |needle: &str| {
+            let byte = source.find(needle).unwrap();
+            source[..byte].chars().count()
+        };
+        let line_text = body.lines[0].to_string();
+        let onto_char = line_text[..line_text.find("onto").unwrap()].chars().count();
+        for (index, ch) in "onto".chars().enumerate() {
+            assert_eq!(
+                body.maps[0].source[onto_char + index],
+                Some(source_offset("onto") + index),
+                "joined char {ch:?}"
+            );
+        }
+        let separator = line_text[..line_text.find(" onto").unwrap()]
+            .chars()
+            .count();
+        assert_eq!(
+            body.maps[0].source[separator],
+            Some(source_offset("\nonto"))
+        );
+        let continues_line = body.lines[2].to_string();
+        let continues_char = continues_line[..continues_line.find("continues").unwrap()]
+            .chars()
+            .count();
+        let continues_offset = source_offset("continues");
+        for (index, _) in "continues".chars().enumerate() {
+            assert_eq!(
+                body.maps[2].source[continues_char + index],
+                Some(continues_offset + index)
+            );
+        }
+        assert_eq!(
+            locate_match(
+                &body.maps,
+                &MatchTarget {
+                    block_index: block,
+                    match_offset: continues_offset,
+                    match_len: "continues".chars().count(),
+                    place: None,
+                },
+            ),
+            Some((2, continues_char))
+        );
+
+        // Command and code blocks keep their source line breaks unchanged.
+        body.current_section_kind = Some(SectionKind::Progress);
+        body.command("echo one\necho two");
+        body.block(
+            &document::BlockKind::Code {
+                language: "text",
+                text: "code one\ncode two".to_owned(),
+            },
+            8,
+        );
+        let tail: Vec<String> = body
+            .lines
+            .iter()
+            .rev()
+            .take(4)
+            .rev()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(tail, ["$ echo one", "  echo two", "code one", "code two"]);
+    }
+
+    #[test]
+    fn narration_prose_reflows_while_other_messages_keep_source_lines() {
+        use crate::detail_settings::SectionKind;
+        let mut body = Body {
+            lines: Vec::new(),
+            maps: Vec::new(),
+            reveal: None,
+            focused_section: None,
+            sections: Vec::new(),
+            current_block: 0,
+            current_section_kind: Some(SectionKind::Progress),
+        };
+        body.message(
+            Role::Commentary,
+            &["note one\nnote two\n\nnext paragraph".to_owned()],
+            "note one\nnote two\n\nnext paragraph",
+        );
+        let texts: Vec<String> = body.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(texts, ["\u{f4be} note one note two", "", "next paragraph"]);
+
+        let mut user = Body {
+            lines: Vec::new(),
+            maps: Vec::new(),
+            reveal: None,
+            focused_section: None,
+            sections: Vec::new(),
+            current_block: 0,
+            current_section_kind: Some(SectionKind::UserInput),
+        };
+        user.message(
+            Role::User,
+            &["user one\nuser two".to_owned()],
+            "user one\nuser two",
+        );
+        let texts: Vec<String> = user.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(texts, ["user one", "user two"]);
     }
 }
