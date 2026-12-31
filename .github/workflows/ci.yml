@@ -61,12 +61,14 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
+      - uses: taiki-e/install-action@nextest
+
       # Compiles every target (lib, gevh/bench/inspect bins, tests) and
       # runs the automated suite. Ignored probes (perf measurements,
       # private-rollout references, installed-gev requirements) stay
       # ignored, as locally. --locked keeps the committed Cargo.lock.
       - name: Test
-        run: cargo test --locked --all-targets
+        run: cargo nextest run --locked --all-targets
 
       # Release profile for every target; dependency artifacts are
       # shared with the test step through the cache above. Run even when
