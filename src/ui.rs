@@ -3028,23 +3028,41 @@ fn draw_modern_borders(
 ) {
     use std::collections::{HashMap, HashSet};
 
-    let mut cells = HashSet::new();
-    if outer.width > 0 && outer.height > 0 {
-        for x in outer.x..outer.right() {
-            cells.insert((x, outer.y));
-            cells.insert((x, outer.bottom() - 1));
-        }
-        for y in outer.y..outer.bottom() {
-            cells.insert((outer.x, y));
-            cells.insert((outer.right() - 1, y));
-        }
+    // Clip every frame and separator segment to the workspace rectangle so no line can extend
+    // past the corner cells, even if a divider rect reaches outside the visible workspace.
+    let workspace = outer.intersection(f.area());
+    if workspace.width == 0 || workspace.height == 0 {
+        return;
     }
-    for divider in dividers {
-        for y in divider.line.y..divider.line.bottom() {
-            for x in divider.line.x..divider.line.right() {
+    let mut cells = HashSet::new();
+    let add_cells = |rect: Rect, cells: &mut HashSet<(u16, u16)>| {
+        let rect = rect.intersection(workspace);
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
                 cells.insert((x, y));
             }
         }
+    };
+    let last_x = workspace.right() - 1;
+    let last_y = workspace.bottom() - 1;
+    add_cells(
+        Rect::new(workspace.x, workspace.y, workspace.width, 1),
+        &mut cells,
+    );
+    add_cells(
+        Rect::new(workspace.x, last_y, workspace.width, 1),
+        &mut cells,
+    );
+    add_cells(
+        Rect::new(workspace.x, workspace.y, 1, workspace.height),
+        &mut cells,
+    );
+    add_cells(
+        Rect::new(last_x, workspace.y, 1, workspace.height),
+        &mut cells,
+    );
+    for divider in dividers {
+        add_cells(divider.line, &mut cells);
     }
     if cells.is_empty() {
         return;
@@ -7590,6 +7608,7 @@ mod tests {
         use crossterm::event::KeyEvent;
         for width in [40, 80] {
             let mut app = App::new();
+            app.border_style = crate::appearance::BorderStyle::Vintage;
             let checkout = crate::session::Repository {
                 branch: Some("main".into()),
                 head: Some("aaaa111122223333444455556666777788889999".into()),
@@ -7692,6 +7711,7 @@ mod tests {
         use crossterm::event::KeyEvent;
 
         let mut app = App::new();
+        app.border_style = crate::appearance::BorderStyle::Vintage;
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         let press = |app: &mut App, code| {
             app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
@@ -7774,22 +7794,23 @@ mod tests {
         assert_eq!(app.settings_page, SettingsPage::Theme);
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(terminal.backend().to_string().contains("Pane border style"));
+        assert_eq!(app.border_style, crate::appearance::BorderStyle::Modern);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.border_style, crate::appearance::BorderStyle::Vintage);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("vintage"));
+        press(&mut app, KeyCode::Esc);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let pane = app.hits.pane_rects[0].1;
+        assert_eq!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "╭");
+        press(&mut app, KeyCode::F(12));
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.border_style, crate::appearance::BorderStyle::Modern);
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        assert!(terminal.backend().to_string().contains("modern"));
         press(&mut app, KeyCode::Esc);
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         let pane = app.hits.pane_rects[0].1;
         assert_ne!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "┌");
         assert_ne!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "╭");
-        press(&mut app, KeyCode::F(12));
-        press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.border_style, crate::appearance::BorderStyle::Vintage);
-        press(&mut app, KeyCode::Esc);
-        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
-        let pane = app.hits.pane_rects[0].1;
-        assert_eq!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "╭");
     }
 
     #[test]
@@ -7797,6 +7818,9 @@ mod tests {
         use crossterm::event::KeyEvent;
 
         let mut app = App::new();
+        app.border_style = crate::appearance::BorderStyle::Vintage;
+        app.border_focused_color = None;
+        app.border_unfocused_color = None;
         app.demo_mut().unwrap().arrived = 1; // Seed a context brick for the rendering fixture.
         app.glyphs = Glyphs::Emoji;
         app.view_mut().sel = Some(0);
@@ -8117,6 +8141,9 @@ mod tests {
 
         let mut app = App::new();
         app.apply_built_in_layout(1);
+        app.border_style = BorderStyle::Vintage;
+        app.border_focused_color = None;
+        app.border_unfocused_color = None;
         let palette = app.theme.palette();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
 
@@ -8225,6 +8252,8 @@ mod tests {
         app.split_focused_layout(Dir::Vertical, 0.5).unwrap();
         app.win.layout.set_focus(wall);
         app.border_style = BorderStyle::Modern;
+        app.border_focused_color = None;
+        app.border_unfocused_color = None;
         let palette = app.theme.palette();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
@@ -8315,7 +8344,7 @@ mod tests {
             Rect::new(tree.x + 1, tree.y + 1, tree.width - 2, tree.height - 2)
         );
         assert!(app.hits.dividers.is_empty());
-        let palette = app.theme.palette();
+        let default_focused = Color::Rgb(0x6c, 0xb4, 0xee);
         let buffer = terminal.backend().buffer();
         for (point, glyph) in [
             ((tree.x, tree.y), "┌"),
@@ -8326,7 +8355,7 @@ mod tests {
             ((tree.x, tree.y + tree.height / 2), "│"),
         ] {
             assert_eq!(buffer[point].symbol(), glyph, "{point:?}");
-            assert_eq!(buffer[point].fg, palette.border, "{point:?}");
+            assert_eq!(buffer[point].fg, default_focused, "{point:?}");
         }
 
         let focused_color = Color::Rgb(1, 2, 3);
@@ -8375,6 +8404,67 @@ mod tests {
     }
 
     #[test]
+    fn modern_frame_clips_overshooting_segments_to_workspace() {
+        use crate::appearance::BorderStyle;
+        use crate::bsp::{Dir, Divider};
+
+        let app = App::new();
+        assert_eq!(app.border_style, BorderStyle::Modern);
+        let palette = app.theme.palette();
+        let outer = Rect::new(4, 3, 20, 8);
+        let dividers = [
+            Divider {
+                split: 1,
+                dir: Dir::Horizontal,
+                line: Rect::new(0, outer.y, 40, 1),
+                parent: outer,
+                ratio: 0.5,
+            },
+            Divider {
+                split: 2,
+                dir: Dir::Horizontal,
+                line: Rect::new(0, outer.y + 4, 40, 1),
+                parent: outer,
+                ratio: 0.5,
+            },
+            Divider {
+                split: 3,
+                dir: Dir::Vertical,
+                line: Rect::new(outer.x + 5, 0, 1, 16),
+                parent: outer,
+                ratio: 0.5,
+            },
+        ];
+        let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_modern_borders(frame, &app, outer, &[], &dividers, &palette);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for (point, glyph) in [
+            ((outer.x, outer.y), "┌"),
+            ((outer.right() - 1, outer.y), "┐"),
+            ((outer.x, outer.bottom() - 1), "└"),
+            ((outer.right() - 1, outer.bottom() - 1), "┘"),
+            ((outer.x, outer.y + 4), "├"),
+            ((outer.right() - 1, outer.y + 4), "┤"),
+            ((outer.x + 5, outer.y), "┬"),
+            ((outer.x + 5, outer.bottom() - 1), "┴"),
+        ] {
+            assert_eq!(buffer[point].symbol(), glyph, "{point:?}");
+        }
+        for y in [outer.y, outer.y + 4] {
+            for x in (0..outer.x).chain(outer.right()..40) {
+                assert_eq!(buffer[(x, y)].symbol(), " ", "({x},{y})");
+            }
+        }
+        for y in (0..outer.y).chain(outer.bottom()..16) {
+            assert_eq!(buffer[(outer.x + 5, y)].symbol(), " ", "(x,{y})");
+        }
+    }
+
+    #[test]
     fn theme_settings_edit_border_colors_and_reject_invalid_hex() {
         use crossterm::event::KeyEvent;
 
@@ -8401,6 +8491,7 @@ mod tests {
         assert!(screen.contains("Unfocused border color"), "{screen}");
 
         press(&mut app, KeyCode::Char('3'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 24);
         type_text(&mut app, "#112233");
         terminal.draw(|frame| draw(frame, &mut app)).unwrap();
         assert!(terminal.backend().to_string().contains("#112233"));
@@ -8428,6 +8519,7 @@ mod tests {
         assert_eq!(app.border_focused_color, Some(Color::Rgb(0x11, 0x22, 0x33)));
 
         press(&mut app, KeyCode::Char('4'));
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), 24);
         type_text(&mut app, "#aAbBcC");
         press(&mut app, KeyCode::Enter);
         assert_eq!(

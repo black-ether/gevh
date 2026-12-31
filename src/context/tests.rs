@@ -754,6 +754,7 @@ fn pan_keeps_numbers_and_occurrence_anchors_when_short_rounds_scroll_out() {
 #[test]
 fn hits_pins_and_detail_geometry_survive_both_modes_at_every_size() {
     let mut app = App::from_session(load("codex.jsonl"));
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     app.open_prompt_workspace();
     app.glyphs = crate::Glyphs::Emoji;
     for context in [false, true] {
@@ -1005,6 +1006,7 @@ fn latest_reference_switches_at_the_last_whole_column_after_pan_or_resize() {
 #[test]
 fn narrow_footer_gives_the_latest_count_precedence_over_the_legend() {
     let mut app = App::from_session(load("codex.jsonl"));
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     toggle(&mut app);
     app.view_mut().size = Size::Micro;
     // Three panes leave just seven cells inside the first wall.

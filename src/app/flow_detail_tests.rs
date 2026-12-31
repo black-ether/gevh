@@ -20,6 +20,7 @@ fn flow_app(name: &str, select: Option<usize>) -> (App, crate::bsp::PaneId) {
     let session =
         crate::session::import("codex", Path::new(&format!("tests/fixtures/{name}"))).unwrap();
     let mut app = App::from_session(session);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     app.detail_settings.flow = true;
     let detail = split_detail(&mut app);
     app.view_mut().sel = select;

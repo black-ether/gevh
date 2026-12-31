@@ -1339,11 +1339,17 @@ impl App {
                     continue;
                 }
                 "border_focused_color" => {
-                    self.border_focused_color = crate::appearance::parse_hex_color(value);
+                    self.border_focused_color = Some(
+                        crate::appearance::parse_hex_color(value)
+                            .unwrap_or(crate::appearance::DEFAULT_BORDER_FOCUSED_COLOR),
+                    );
                     continue;
                 }
                 "border_unfocused_color" => {
-                    self.border_unfocused_color = crate::appearance::parse_hex_color(value);
+                    self.border_unfocused_color = Some(
+                        crate::appearance::parse_hex_color(value)
+                            .unwrap_or(crate::appearance::DEFAULT_BORDER_UNFOCUSED_COLOR),
+                    );
                     continue;
                 }
                 "background" => (&mut colors.background, ColorChoice::BACKGROUNDS),
@@ -1372,21 +1378,24 @@ mod tests {
         use ratatui::style::Color;
 
         let mut app = App::new();
-        assert_eq!(app.border_style, BorderStyle::Vintage);
-        assert_eq!(app.border_focused_color, None);
-        assert_eq!(app.border_unfocused_color, None);
+        assert_eq!(app.border_style, BorderStyle::Modern);
+        assert_eq!(app.border_focused_color, Some(Color::Rgb(0x6c, 0xb4, 0xee)));
+        assert_eq!(
+            app.border_unfocused_color,
+            Some(Color::Rgb(0x00, 0x47, 0xab))
+        );
 
         app.restore_appearance(
-            "border_style=modern\nborder_focused_color=#112233\nborder_unfocused_color=#aAbBcC\n",
+            "border_style=vintage\nborder_focused_color=#112233\nborder_unfocused_color=#aAbBcC\n",
         );
-        assert_eq!(app.border_style, BorderStyle::Modern);
+        assert_eq!(app.border_style, BorderStyle::Vintage);
         assert_eq!(app.border_focused_color, Some(Color::Rgb(0x11, 0x22, 0x33)));
         assert_eq!(
             app.border_unfocused_color,
             Some(Color::Rgb(0xaa, 0xbb, 0xcc))
         );
         let prefs = app.appearance_preferences();
-        assert!(prefs.contains("border_style=modern\n"), "{prefs}");
+        assert!(prefs.contains("border_style=vintage\n"), "{prefs}");
         assert!(prefs.contains("border_focused_color=#112233\n"), "{prefs}");
         assert!(
             prefs.contains("border_unfocused_color=#aabbcc\n"),
@@ -1394,20 +1403,29 @@ mod tests {
         );
         let mut restored = App::new();
         restored.restore_appearance(&prefs);
-        assert_eq!(restored.border_style, BorderStyle::Modern);
+        assert_eq!(restored.border_style, BorderStyle::Vintage);
         assert_eq!(restored.border_focused_color, app.border_focused_color);
         assert_eq!(restored.border_unfocused_color, app.border_unfocused_color);
 
         app.restore_appearance(
             "border_style=bogus\nborder_focused_color=nope\nborder_unfocused_color=#fff\n",
         );
-        assert_eq!(app.border_style, BorderStyle::Vintage);
-        assert_eq!(app.border_focused_color, None);
-        assert_eq!(app.border_unfocused_color, None);
+        assert_eq!(app.border_style, BorderStyle::Modern);
+        assert_eq!(app.border_focused_color, Some(Color::Rgb(0x6c, 0xb4, 0xee)));
+        assert_eq!(
+            app.border_unfocused_color,
+            Some(Color::Rgb(0x00, 0x47, 0xab))
+        );
         let defaults = app.appearance_preferences();
-        assert!(defaults.contains("border_style=vintage\n"), "{defaults}");
-        assert!(!defaults.contains("border_focused_color"), "{defaults}");
-        assert!(!defaults.contains("border_unfocused_color"), "{defaults}");
+        assert!(defaults.contains("border_style=modern\n"), "{defaults}");
+        assert!(
+            defaults.contains("border_focused_color=#6cb4ee\n"),
+            "{defaults}"
+        );
+        assert!(
+            defaults.contains("border_unfocused_color=#0047ab\n"),
+            "{defaults}"
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ use ratatui::{backend::TestBackend, Terminal};
 #[test]
 fn an_unpinned_detail_reads_the_session_view_input_last_reached() {
     let mut app = app_with_events(3);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, right) = two_panes(&mut app, Kind::Detail);
     let lower = app.win.layout.split(left, Dir::Vertical, 0.55).unwrap();
     app.set_kind_in(lower, Kind::Wall);

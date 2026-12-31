@@ -630,6 +630,7 @@ fn text_selection_survives_scroll_and_invalidates_after_view_changes() {
 fn wheel_dispatch_at_every_split_cell() {
     let mut app =
         App::load_recording("codex", std::path::Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, right) = two_panes(&mut app, Kind::Detail);
     let bottom = app.win.layout.split(right, Dir::Vertical, 0.55).unwrap();
     let corner = app.win.layout.split(bottom, Dir::Horizontal, 0.45).unwrap();
@@ -685,6 +686,7 @@ fn wheel_dispatch_at_every_split_cell() {
 #[test]
 fn wheel_ignores_chrome_and_never_retargets_keyboard() {
     let mut app = app_with_events(120);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, right) = two_panes(&mut app, Kind::Wall);
     let below = app.win.layout.split(right, Dir::Vertical, 0.5).unwrap();
     app.set_kind_in(below, Kind::System);
@@ -938,6 +940,7 @@ fn detail_mouse_drag_extends_across_scrolled_content_and_wrapped_text() {
 #[test]
 fn detail_selection_invalidates_on_document_replacement() {
     let mut app = recording("codex.jsonl");
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let pane = app.win.layout.focus();
     let detail = app.win.layout.split(pane, Dir::Horizontal, 0.6).unwrap();
     app.set_kind_in(detail, Kind::Detail);
@@ -1013,6 +1016,7 @@ fn detail_selection_invalidates_on_document_replacement() {
 
     // Selecting another round changes the ordinary document key.
     let mut app = recording("codex.jsonl");
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let detail = app.win.layout.split(0, Dir::Horizontal, 0.6).unwrap();
     app.set_kind_in(detail, Kind::Detail);
     app.view_mut().sel = Some(0);

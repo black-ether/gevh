@@ -58,6 +58,7 @@ fn imported_gev_workspace_and_shell() {
     )
     .unwrap();
     let mut app = App::from_session(session);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     app.open_prompt_workspace();
     let saved = app.layout_preferences();
     app.choose_layout(0);
@@ -518,6 +519,7 @@ fn row_text(terminal: &Terminal<TestBackend>, y: u16, x: u16, width: u16) -> Str
 #[test]
 fn zoom_maximizes_the_focused_pane_and_restores_the_nested_split() {
     let mut app = app_with_events(4);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let left = app.win.layout.focus();
     let right = app.win.layout.split(left, Dir::Horizontal, 0.62).unwrap();
     let bottom = app.win.layout.split(right, Dir::Vertical, 0.45).unwrap();
@@ -586,6 +588,7 @@ fn zoom_maximizes_the_focused_pane_and_restores_the_nested_split() {
 #[test]
 fn a_zoomed_pane_keeps_its_tabs_and_switches_them() {
     let mut app = app_with_events(4);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, _right) = two_panes(&mut app, Kind::Detail);
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     frame(&mut app, &mut terminal);
@@ -621,6 +624,7 @@ fn a_zoomed_pane_keeps_its_tabs_and_switches_them() {
 #[test]
 fn zoom_follows_window_resizing() {
     let mut app = app_with_events(3);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, _right) = two_panes(&mut app, Kind::Detail);
     let mut terminal = Terminal::new(TestBackend::new(100, 28)).unwrap();
     frame(&mut app, &mut terminal);
@@ -657,6 +661,7 @@ fn zoom_follows_window_resizing() {
 #[test]
 fn zoom_rebuilds_mouse_hit_regions_before_during_and_after() {
     let mut app = app_with_events(4);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, right) = two_panes(&mut app, Kind::Detail);
     let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
     frame(&mut app, &mut terminal);
@@ -839,6 +844,7 @@ fn a_hidden_shell_keeps_running_while_its_neighbour_is_zoomed() {
 #[test]
 fn closing_the_zoomed_pane_restores_a_valid_workspace() {
     let mut app = app_with_events(3);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, right) = two_panes(&mut app, Kind::Detail);
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     frame(&mut app, &mut terminal);
@@ -862,6 +868,7 @@ fn closing_the_zoomed_pane_restores_a_valid_workspace() {
 #[test]
 fn zoom_leaves_a_single_pane_workspace_valid() {
     let mut app = app_with_events(2);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
     frame(&mut app, &mut terminal);
     let tree = app.hits.tree.unwrap().0;
@@ -924,6 +931,7 @@ fn repeated_zoom_toggles_restore_the_layout_and_never_persist_the_override() {
 #[test]
 fn zoom_ends_when_focus_leaves_the_maximized_pane() {
     let mut app = app_with_events(3);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let (left, right) = two_panes(&mut app, Kind::Detail);
     app.set_kind_in(left, Kind::Wall);
     app.set_kind_in(right, Kind::Detail);

@@ -374,11 +374,16 @@ impl BrickWeight {
     }
 }
 
+/// Default focused border color used when `border_focused_color` is unset in `appearance.conf`.
+pub const DEFAULT_BORDER_FOCUSED_COLOR: Color = Color::Rgb(0x6c, 0xb4, 0xee);
+/// Default unfocused border color used when `border_unfocused_color` is unset in `appearance.conf`.
+pub const DEFAULT_BORDER_UNFOCUSED_COLOR: Color = Color::Rgb(0x00, 0x47, 0xab);
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum BorderStyle {
     #[default]
-    Vintage,
     Modern,
+    Vintage,
 }
 
 impl BorderStyle {
@@ -443,7 +448,7 @@ mod tests {
 
     #[test]
     fn border_style_parse_and_fallback() {
-        assert_eq!(BorderStyle::default(), BorderStyle::Vintage);
+        assert_eq!(BorderStyle::default(), BorderStyle::Modern);
         assert_eq!(BorderStyle::parse("vintage"), Some(BorderStyle::Vintage));
         assert_eq!(BorderStyle::parse(" modern "), Some(BorderStyle::Modern));
         assert_eq!(BorderStyle::Vintage.next(), BorderStyle::Modern);

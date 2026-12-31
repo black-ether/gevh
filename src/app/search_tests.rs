@@ -159,6 +159,7 @@ fn search_inline_interaction_persists_query_and_wraps_with_mouse_arrows() {
         json!({"type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r1","usage":{"input_tokens":10,"output_tokens":2}}}),
     ]);
     let mut app = App::from_session(session);
+    app.border_style = crate::appearance::BorderStyle::Vintage;
     let detail = split_detail(&mut app);
     let mut terminal = Terminal::new(TestBackend::new(140, 30)).unwrap();
     frame(&mut app, &mut terminal);
