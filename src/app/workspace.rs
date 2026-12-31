@@ -993,6 +993,10 @@ impl Workspace {
         });
         record.projection = prepared.projection;
         record.revision = record.revision.wrapping_add(1);
+        // Installing a recording selects the single playback transport, as
+        // the synchronous insert path does; without this the timeline never
+        // appears for a freshly loaded recording.
+        self.select_playback_session(id);
         Some(lengths_changed)
     }
 

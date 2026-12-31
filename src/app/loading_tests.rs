@@ -149,6 +149,31 @@ fn background_loading_matches_synchronous_preparation_and_reuses_projection() {
 }
 
 #[test]
+fn async_install_selects_playback_transport_and_shows_timeline() {
+    for (adapter, relative) in [("codex", "codex.jsonl"), ("gev", "gev/direct/events.jsonl")] {
+        let path = fixture(relative);
+        let mut app = App::open_recording(adapter, &path);
+        let id = app.ws.default_session_id().unwrap();
+        assert!(
+            app.playback().is_none(),
+            "no transport while {relative} is still loading"
+        );
+        wait_idle(&mut app);
+        assert_eq!(
+            app.ws.playback_id(),
+            Some(id),
+            "installing {relative} selects it as the playback transport"
+        );
+        assert!(app.playback().is_some(), "playback available for {relative}");
+        let _ = frame_text(&mut app, 120, 32);
+        assert!(
+            app.hits.timeline_track.is_some(),
+            "timeline row drawn for freshly loaded {relative}"
+        );
+    }
+}
+
+#[test]
 fn loading_phase_progress_and_delayed_indicator_render_in_session_pane() {
     let fixture = fixture("codex.jsonl");
     let mut app = App::new();
