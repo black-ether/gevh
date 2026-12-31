@@ -396,6 +396,13 @@ impl BorderStyle {
             _ => None,
         }
     }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Vintage => Self::Modern,
+            Self::Modern => Self::Vintage,
+        }
+    }
 }
 
 /// Parses a `#rrggbb` color value. Malformed values return `None`.
@@ -439,6 +446,8 @@ mod tests {
         assert_eq!(BorderStyle::default(), BorderStyle::Vintage);
         assert_eq!(BorderStyle::parse("vintage"), Some(BorderStyle::Vintage));
         assert_eq!(BorderStyle::parse(" modern "), Some(BorderStyle::Modern));
+        assert_eq!(BorderStyle::Vintage.next(), BorderStyle::Modern);
+        assert_eq!(BorderStyle::Modern.next(), BorderStyle::Vintage);
         for invalid in ["", "Modern", "fancy", "plain", "0"] {
             assert_eq!(BorderStyle::parse(invalid), None, "{invalid}");
         }

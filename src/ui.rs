@@ -1396,6 +1396,10 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
         SettingsPage::Theme => {
             let lines = [
                 Line::from(format!(" 1 Color theme           {}", app.theme.label())),
+                Line::from(format!(
+                    " 2 Pane border style     {}",
+                    app.border_style.label()
+                )),
                 Line::from(vec![
                     Span::raw(" Preview "),
                     Span::styled(" Surface ", Style::new().bg(palette.background)),
@@ -7584,6 +7588,34 @@ mod tests {
         assert!(terminal.backend().buffer()[position]
             .modifier
             .contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn theme_settings_cycle_pane_border_style() {
+        use crossterm::event::KeyEvent;
+
+        let mut app = App::new();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let press = |app: &mut App, code| {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 24);
+        };
+        press(&mut app, KeyCode::F(12));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.settings_page, SettingsPage::Theme);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("Pane border style"));
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.border_style, crate::appearance::BorderStyle::Modern);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert!(terminal.backend().to_string().contains("modern"));
+        press(&mut app, KeyCode::Esc);
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let pane = app.hits.pane_rects[0].1;
+        assert_eq!(terminal.backend().buffer()[(pane.x, pane.y)].symbol(), "┌");
+        press(&mut app, KeyCode::F(12));
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.border_style, crate::appearance::BorderStyle::Vintage);
     }
 
     #[test]

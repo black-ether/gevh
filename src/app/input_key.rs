@@ -41,6 +41,7 @@ impl App {
             (Display, KeyCode::Char('3')) => self.show_shortcut_hints = !self.show_shortcut_hints,
             (Display, KeyCode::Char('4')) => self.show_timeline = !self.show_timeline,
             (Theme, KeyCode::Char('1')) => self.theme = self.theme.next(),
+            (Theme, KeyCode::Char('2')) => self.border_style = self.border_style.next(),
             (Session, KeyCode::Char('1')) => {
                 self.session_colors.input = self.session_colors.input.next(ColorChoice::BRICKS)
             }
