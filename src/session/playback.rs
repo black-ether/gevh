@@ -364,6 +364,20 @@ impl Playback {
         self.elapsed.checked_sub(record.at)
     }
 
+    /// Scheduled gap between `line` and the record immediately before it in
+    /// the capture. Used to pace records timestamped only at completion.
+    pub fn record_gap(&self, line: usize) -> Option<Duration> {
+        let index = line.checked_sub(1)?;
+        let current = self.records.get(index)?;
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| self.records.get(previous));
+        Some(
+            previous
+                .map_or(Duration::ZERO, |previous| current.at.saturating_sub(previous.at)),
+        )
+    }
+
     pub fn frame_deadline(&self) -> Option<Instant> {
         self.last.map(|at| at + Duration::from_millis(33))
     }

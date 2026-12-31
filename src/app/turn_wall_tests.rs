@@ -801,7 +801,7 @@ fn turn_detail_playback_reveals_gate_final_answers_without_future_leaks() {
     app.advance_playback(t + Duration::from_millis(2100));
     let partial = frame(&mut app);
     assert!(partial.contains("Final Answer"), "{partial}");
-    assert!(partial.contains("FUT"), "partial answer missing: {partial}");
+    assert!(partial.contains("FU"), "partial answer missing: {partial}");
     assert!(
         !partial.contains("FUTURE-ANSWER-1234567890"),
         "future answer fully leaked: {partial}"

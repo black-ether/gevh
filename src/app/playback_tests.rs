@@ -1015,12 +1015,18 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     assert!(partial.contains("Round 01"), "{partial}");
     assert!(!partial.contains("BEGIN"), "{partial}");
     assert!(!partial.contains("END-"), "{partial}");
-    assert!(!partial.contains("Exit 0"), "{partial}");
+    assert!(
+        partial.contains("Outcome · Exit 0 · Completed · 500 ms"),
+        "{partial}"
+    );
     assert!(!partial.contains("ZEBRA"), "{partial}");
 
     app.control_at(Toggle, at(1050));
     let paused = frame(&mut app);
-    assert!(!paused.contains("Exit 0"), "{paused}");
+    assert!(
+        paused.contains("Outcome · Exit 0 · Completed · 500 ms"),
+        "{paused}"
+    );
     assert!(!paused.contains("BEGIN"), "{paused}");
     app.advance_playback(at(1400));
     assert_eq!(frame(&mut app), paused);
@@ -1028,7 +1034,10 @@ fn round_detail_reveal_gates_operation_results_status_and_final_answers() {
     app.advance_playback(at(1500));
     let resumed = frame(&mut app);
     assert!(!resumed.contains("BEGIN"), "{resumed}");
-    assert!(!resumed.contains("Exit 0"), "{resumed}");
+    assert!(
+        resumed.contains("Outcome · Exit 0 · Completed · 500 ms"),
+        "{resumed}"
+    );
 
     app.seek(Duration::from_millis(900));
     let earlier = frame(&mut app);

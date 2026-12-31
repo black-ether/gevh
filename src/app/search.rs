@@ -275,6 +275,11 @@ fn scan_document(
 ) {
     let blocks = &document.blocks;
     let mut visible = vec![true; blocks.len()];
+    let mut run = reveal.map(|(player, rate)| {
+        crate::execution::RevealRun::new(session, player, rate)
+    });
+    let mut groups: Vec<(usize, RevealUnit, bool)> = Vec::new();
+    let mut gates: Vec<(usize, usize, RevealUnit, usize)> = Vec::new();
     let mut index = 0usize;
     while index < blocks.len() {
         if matches!(blocks[index].kind, BlockKind::Section(_)) {
@@ -282,16 +287,10 @@ fn scan_document(
             continue;
         }
         if let Some(gate) = blocks[index].gate {
-            visible[index] = reveal.is_none_or(|(player, rate)| {
-                crate::execution::reveal_complete(
-                    session,
-                    player,
-                    rate,
-                    gate.record,
-                    gate.unit,
-                    gate.units,
-                )
-            });
+            if run.is_some() {
+                visible[index] = false;
+                gates.push((index, gate.record, gate.unit, gate.units));
+            }
             index += 1;
             continue;
         }
@@ -309,12 +308,28 @@ fn scan_document(
             units = units.saturating_add(reveal_units(&blocks[index].kind, spec.unit));
             index += 1;
         }
-        let complete = reveal.is_none_or(|(player, rate)| {
-            crate::execution::reveal_complete(session, player, rate, spec.record, spec.unit, units)
-        });
+        let complete = match run.as_mut() {
+            Some(run) => run.plan(spec.record, spec.unit, units),
+            None => true,
+        };
+        groups.push((spec.record, spec.unit, complete));
         for item in &mut visible[start..index] {
             *item = complete;
         }
+    }
+    for (index, record, unit, units) in gates {
+        let matching: Vec<bool> = groups
+            .iter()
+            .filter(|(group_record, group_unit, _)| {
+                *group_record == record && *group_unit == unit
+            })
+            .map(|(_, _, complete)| *complete)
+            .collect();
+        visible[index] = match run.as_ref() {
+            None => true,
+            Some(run) if matching.is_empty() => run.complete_raw(record, unit, units),
+            Some(_) => matching.into_iter().all(|complete| complete),
+        };
     }
 
     let mut stack: Vec<(u8, String, String)> = Vec::new();

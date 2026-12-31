@@ -1041,10 +1041,9 @@ fn execution_detail_playback_reveals_gate_output_without_future_leaks() {
 
     app.advance_playback(t + Duration::from_millis(6000));
     let partial = frame(&mut app);
-    assert!(partial.contains("FUT"), "partial output missing: {partial}");
     assert!(
-        !partial.contains(marker),
-        "future output fully leaked: {partial}"
+        partial.contains(marker),
+        "tool output should appear whole when due: {partial}"
     );
     app.advance_playback(t + Duration::from_millis(14000));
     let full = frame(&mut app);

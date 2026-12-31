@@ -342,12 +342,16 @@ fn playback_reveals_only_observed_content_and_flushes_at_eof() {
     p.advance(at(1000), &mut s);
     assert_eq!(detail(&p, 1), ("abcdefghij".into(), false));
     let (result, pending) = detail(&p, 4);
-    assert!(pending && result.ends_with("1234567890123456"), "{result}");
+    assert!(
+        pending && !result.contains("1234567890123456"),
+        "tool output waited behind action arguments: {result}"
+    );
     p.advance(at(1250), &mut s);
-    assert!(detail(&p, 4).0.ends_with("result"));
-    assert!(detail(&p, 6).0.ends_with("1234567890123456"));
+    assert!(!detail(&p, 4).0.contains("1234567890123456"));
+    assert!(!detail(&p, 6).0.contains("shell"));
     p.advance(at(1500), &mut s);
-    assert!(detail(&p, 6).0.ends_with("shell"));
+    assert!(detail(&p, 4).0.ends_with("result"));
+    assert!(!detail(&p, 6).0.contains("shell"));
     assert!(detail(&p, 7).0.ends_with("+first"));
     p.advance(at(1565), &mut s);
     assert!(detail(&p, 7).0.ends_with("-second"));
@@ -767,4 +771,450 @@ fn playback_seek_and_resume_prefixes_reconcile_command_links() {
     p.seek(p.total().unwrap().0, &mut finalized);
     assert!(finalized.is_some());
     assert_eq!(command_parent(finalized.as_ref().unwrap()), expected);
+}
+
+fn reveal_stamp(ms: u64) -> String {
+    format!("2026-01-01T00:00:{:02}.{:03}Z", ms / 1000, ms % 1000)
+}
+
+fn reveal_bytes(rows: &[serde_json::Value]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for row in rows {
+        bytes.extend(format!("{row}\n").into_bytes());
+    }
+    bytes
+}
+
+fn reveal_round(
+    p: &Playback,
+    rate: u32,
+    settings: &crate::detail_settings::DetailSettings,
+    expansion: &std::collections::BTreeMap<String, bool>,
+    reveals: &std::collections::BTreeSet<String>,
+    auto: crate::execution::AutoReveal,
+) -> (String, bool) {
+    let snapshot = p.open().expect("playback prefix is open");
+    let round = snapshot.access().rounds().next().expect("a round exists");
+    let palette = crate::appearance::Theme::default().palette();
+    let (_header, detail) = crate::execution::round_detail_with_header(
+        snapshot,
+        round,
+        &palette,
+        Some(p),
+        rate,
+        settings,
+        (expansion, reveals, None, auto),
+    );
+    (
+        detail
+            .lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        detail.pending,
+    )
+}
+
+fn reveal_message_row(
+    ms: u64,
+    history: u64,
+    id: &str,
+    phase: &str,
+    content: &str,
+    duration_ms: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "timestamp": reveal_stamp(ms),
+        "type": "response_item",
+        "metadata": {"history_sequence": history, "sampled_through_sequence": 1},
+        "payload": {
+            "type": "message",
+            "role": "assistant",
+            "id": id,
+            "phase": phase,
+            "response_id": "r1",
+            "content": content,
+            "duration_ms": duration_ms,
+            "time_to_first_token_ms": 200,
+        }
+    })
+}
+
+fn two_message_recording() -> (Playback, Option<Session>) {
+    let rows = [
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"go"}}),
+        reveal_message_row(1000, 2, "m1", "commentary", &"A".repeat(20), 1200),
+        reveal_message_row(1100, 3, "m2", "final_answer", &"B".repeat(20), 1200),
+        serde_json::json!({"timestamp": reveal_stamp(10000),"type":"world_state"}),
+    ];
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("codex", reader, reveal_bytes(&rows));
+    let mut s = Some(session);
+    let t = Instant::now();
+    start(&mut p, &mut s, t);
+    p.advance(t + Duration::from_millis(1200), &mut s);
+    (p, s)
+}
+
+#[test]
+fn adjacent_text_sections_reveal_sequentially() {
+    let rows = [
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"go"}}),
+        reveal_message_row(1000, 2, "m1", "commentary", &"A".repeat(20), 2200),
+        reveal_message_row(1000, 3, "m2", "final_answer", &"B".repeat(20), 2200),
+        serde_json::json!({"timestamp": reveal_stamp(10000),"type":"world_state"}),
+    ];
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("codex", reader, reveal_bytes(&rows));
+    let mut s = Some(session);
+    let t = Instant::now();
+    start(&mut p, &mut s, t);
+    let settings = crate::detail_settings::DetailSettings::default();
+    let expansion = std::collections::BTreeMap::new();
+    let reveals = std::collections::BTreeSet::new();
+    p.advance(t + Duration::from_millis(1000), &mut s);
+    p.advance(t + Duration::from_millis(2000), &mut s);
+    let (text, pending) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Off,
+    );
+    assert!(pending, "first section still animating");
+    assert!(text.contains("AAAAAAAAAA"), "{text}");
+    assert!(!text.contains(&"A".repeat(20)), "{text}");
+    assert!(!text.contains('B'), "second section revealed early: {text}");
+    p.advance(t + Duration::from_millis(3000), &mut s);
+    let (text, pending) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Off,
+    );
+    assert!(pending, "second section started animating");
+    assert!(text.contains(&"A".repeat(20)), "{text}");
+    assert!(text.contains("BB"), "{text}");
+    assert!(!text.contains(&"B".repeat(20)), "{text}");
+    p.advance(t + Duration::from_millis(5000), &mut s);
+    let (text, pending) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Off,
+    );
+    assert!(!pending, "{text}");
+    assert!(text.contains(&"A".repeat(20)), "{text}");
+    assert!(text.contains(&"B".repeat(20)), "{text}");
+}
+
+#[test]
+fn tool_result_appears_whole_at_due_time() {
+    let output = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!!";
+    let rows = [
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"run"}}),
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"function_call","call_id":"x","name":"exec","arguments":"{}","response_id":"r1"}}),
+        serde_json::json!({"timestamp": reveal_stamp(2000),"type":"response_item","metadata":{"history_sequence":3},"payload":{"type":"function_call_output","call_id":"x","output":output}}),
+        serde_json::json!({"timestamp": reveal_stamp(8000),"type":"world_state"}),
+    ];
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("codex", reader, reveal_bytes(&rows));
+    let mut s = Some(session);
+    let t = Instant::now();
+    start(&mut p, &mut s, t);
+    p.advance(t + Duration::from_millis(2000), &mut s);
+    let snapshot = p.open().unwrap();
+    let tool = snapshot
+        .execution()
+        .find(|activity| activity.kind == crate::session::Kind::Tool)
+        .expect("tool activity");
+    let view = snapshot.semantic_activity(&tool.id).unwrap();
+    let (lines, pending) = crate::execution::playback_detail(
+        snapshot,
+        &view,
+        &crate::appearance::Theme::default().palette(),
+        Some(&p),
+        60,
+    );
+    let text = lines
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(text.contains(output), "tool result was partial: {text}");
+    assert!(!pending, "{text}");
+}
+
+#[test]
+fn sequential_reveal_catches_up_to_delivered_record_frontier() {
+    let rows = [
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"go"}}),
+        reveal_message_row(1000, 2, "m1", "commentary", &"A".repeat(20), 10200),
+        reveal_message_row(1100, 3, "m2", "final_answer", &"B".repeat(20), 10200),
+        reveal_message_row(1200, 4, "m3", "commentary", &"C".repeat(20), 10200),
+        reveal_message_row(1300, 5, "m4", "final_answer", &"D".repeat(20), 10200),
+        serde_json::json!({"timestamp": reveal_stamp(1400),"type":"world_state"}),
+        serde_json::json!({"timestamp": reveal_stamp(1500),"type":"world_state"}),
+        serde_json::json!({"timestamp": reveal_stamp(10000),"type":"world_state"}),
+    ];
+    let reader = Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let (mut p, session) = Playback::prepare("codex", reader, reveal_bytes(&rows));
+    let mut s = Some(session);
+    let t = Instant::now();
+    start(&mut p, &mut s, t);
+    let settings = crate::detail_settings::DetailSettings::default();
+    let expansion = std::collections::BTreeMap::new();
+    let reveals = std::collections::BTreeSet::new();
+    let bound = crate::execution::MAX_REVEAL_RECORD_LAG;
+    // At 1300 ms frontier is 6: A (record 3) is 3 behind and completes by
+    // catch-up; B (record 4) starts at lag 2; C and D stay unrevealed.
+    p.advance(t + Duration::from_millis(1300), &mut s);
+    let (text, pending) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Off,
+    );
+    assert!(pending, "{text}");
+    assert!(text.contains(&"A".repeat(20)), "{text}");
+    assert!(
+        text.contains('B') && !text.contains(&"B".repeat(20)),
+        "animating record 4 should be partial: {text}"
+    );
+    assert!(!text.contains('C'), "{text}");
+    assert!(!text.contains('D'), "{text}");
+    assert!(6usize.saturating_sub(4) <= bound);
+    // At 1400 ms frontier is 7: B (record 4) is 3 behind and completes; C
+    // (record 5) starts at lag 2.
+    p.advance(t + Duration::from_millis(1400), &mut s);
+    let (text, _) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Off,
+    );
+    assert!(text.contains(&"B".repeat(20)), "{text}");
+    assert!(
+        text.contains('C') && !text.contains(&"C".repeat(20)),
+        "animating record 5 should be partial: {text}"
+    );
+    assert!(!text.contains('D'), "{text}");
+    assert!(7usize.saturating_sub(5) <= bound);
+    // At 1500 ms frontier is 8: C (record 5) is 3 behind and completes; D
+    // (record 6) starts at lag 2.
+    p.advance(t + Duration::from_millis(1500), &mut s);
+    let (text, _) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Off,
+    );
+    assert!(text.contains(&"C".repeat(20)), "{text}");
+    assert!(text.contains('D'), "D did not start: {text}");
+    assert!(!text.contains(&"D".repeat(20)), "{text}");
+    assert!(8usize.saturating_sub(6) <= bound);
+}
+
+#[test]
+fn seek_rederives_sequential_reveal_without_stale_queue() {
+    let reader_fixture = || Ingestor::new("codex", Path::new("tests/fixtures/codex.jsonl")).unwrap();
+    let rows = [
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        serde_json::json!({"timestamp": reveal_stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"go"}}),
+        reveal_message_row(1000, 2, "m1", "commentary", &"A".repeat(20), 1200),
+        reveal_message_row(1100, 3, "m2", "final_answer", &"B".repeat(20), 1200),
+        serde_json::json!({"timestamp": reveal_stamp(10000),"type":"world_state"}),
+    ];
+    let (mut p, session) = Playback::prepare("codex", reader_fixture(), reveal_bytes(&rows));
+    let mut s = Some(session);
+    let settings = crate::detail_settings::DetailSettings::default();
+    let expansion = std::collections::BTreeMap::new();
+    let reveals = std::collections::BTreeSet::new();
+    let render = |p: &Playback| {
+        reveal_round(
+            p,
+            60,
+            &settings,
+            &expansion,
+            &reveals,
+            crate::execution::AutoReveal::Off,
+        )
+    };
+    // Forward seek marks all delivered content complete.
+    p.seek(Duration::from_millis(3000), &mut s);
+    let (text, pending) = render(&p);
+    assert!(!pending, "{text}");
+    assert!(text.contains(&"A".repeat(20)), "{text}");
+    assert!(text.contains(&"B".repeat(20)), "{text}");
+    // Backward seek re-derives the prefix and replays sequentially.
+    p.seek(Duration::from_millis(500), &mut s);
+    let t = Instant::now();
+    p.control(Toggle, t, &mut s);
+    p.advance(t + Duration::from_millis(700), &mut s);
+    let (text, pending) = render(&p);
+    assert!(pending, "{text}");
+    assert!(text.contains("AAAAA"), "{text}");
+    assert!(!text.contains(&"A".repeat(20)), "{text}");
+    assert!(!text.contains('B'), "{text}");
+    p.advance(t + Duration::from_millis(1500), &mut s);
+    let (text, pending) = render(&p);
+    assert!(pending, "{text}");
+    assert!(text.contains(&"A".repeat(20)), "{text}");
+    assert!(text.contains("BB"), "{text}");
+    assert!(!text.contains(&"B".repeat(20)), "{text}");
+}
+
+#[test]
+fn folded_or_hidden_sections_do_not_stall_the_reveal_queue() {
+    use crate::detail_settings::{SectionKind, SectionState};
+    let (mut p, s) = two_message_recording();
+    let _ = s;
+    let settings = crate::detail_settings::DetailSettings::default();
+    let expansion = std::collections::BTreeMap::new();
+    let reveals = std::collections::BTreeSet::new();
+    for state in [SectionState::Hide, SectionState::Fold] {
+        let mut settings = settings.clone();
+        settings.set_section(SectionKind::Progress, state);
+        settings.set_section(SectionKind::FinalAnswer, SectionState::Open);
+        let (text, pending) = reveal_round(
+            &p,
+            60,
+            &settings,
+            &expansion,
+            &reveals,
+            crate::execution::AutoReveal::Off,
+        );
+        assert!(pending, "{state:?}: second section did not animate: {text}");
+        assert!(text.contains("BBB"), "{state:?}: {text}");
+        assert!(!text.contains(&"B".repeat(20)), "{state:?}: {text}");
+        assert!(!text.contains("AAAAA"), "{state:?}: hidden content shown: {text}");
+    }
+    // A manually folded (auto-unfold suppressed) Progress section is skipped by
+    // the queue; the later Final Answer section animates instead.
+    let snapshot = p.open().unwrap();
+    let round = snapshot.access().rounds().next().unwrap();
+    let original = crate::session::document::round(snapshot, &round);
+    let progress_key = original
+        .blocks
+        .iter()
+        .find_map(|block| {
+            (block.section_kind == Some(SectionKind::Progress))
+                .then(|| block.section_key.clone())
+        })
+        .expect("progress section");
+    let mut expansion = std::collections::BTreeMap::new();
+    expansion.insert(progress_key, false);
+    let mut settings = settings;
+    settings.set_section(SectionKind::Progress, SectionState::Open);
+    settings.set_section(SectionKind::FinalAnswer, SectionState::Open);
+    let frontier = p.delivered_records();
+    let (text, pending) = reveal_round(
+        &p,
+        60,
+        &settings,
+        &expansion,
+        &reveals,
+        crate::execution::AutoReveal::Frontier(frontier),
+    );
+    assert!(pending, "{text}");
+    assert!(text.contains("BBB"), "{text}");
+    assert!(!text.contains("AAAAA"), "{text}");
+    let _ = &mut p;
+}
+
+#[test]
+fn gev_request_span_paces_tool_call_arguments_in_activity_detail() {
+    let path = "tests/fixtures/gev/native/basic/events.jsonl";
+    let raw = std::fs::read_to_string(path).unwrap();
+    let mut rows: Vec<serde_json::Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let mut after = false;
+    let mut later = 0u64;
+    for row in &mut rows {
+        if row["kind"] == "request_end" && row["request_id"] == 1 {
+            row["duration_ms"] = serde_json::json!(1200);
+            row["time_to_first_token_ms"] = serde_json::json!(200);
+            after = true;
+            continue;
+        }
+        if after {
+            row["ts"] = serde_json::json!(format!(
+                "2026-12-26T09:40:{:02}.{:03}Z",
+                later / 1000,
+                later % 1000
+            ));
+            later += 250;
+        }
+    }
+    rows.push(serde_json::json!({
+        "kind": "metadata_update",
+        "session_id": "18f5000000000001",
+        "title": "later",
+        "ts": "2026-12-26T09:50:00.000Z"
+    }));
+    let mut bytes = Vec::new();
+    for row in &rows {
+        bytes.extend(format!("{row}\n").into_bytes());
+    }
+    let reader = Ingestor::new("gev", Path::new(path)).unwrap();
+    let (mut p, session) = Playback::prepare("gev", reader, bytes);
+    let mut s = Some(session);
+    let t = Instant::now();
+    start(&mut p, &mut s, t);
+    p.advance(t + Duration::from_millis(500), &mut s);
+    let palette = crate::appearance::Theme::default().palette();
+    let (tool_id, full, partial) = {
+        let snapshot = p.open().unwrap();
+        let tool = snapshot
+            .execution()
+            .find(|activity| activity.kind == Kind::Tool)
+            .expect("tool activity");
+        let tool_id = tool.id.clone();
+        let view = snapshot.semantic_activity(&tool_id).unwrap();
+        let full = crate::execution::playback_detail(snapshot, &view, &palette, None, 1)
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let partial = crate::execution::playback_detail(snapshot, &view, &palette, Some(&p), 1)
+            .0
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        (tool_id, full, partial)
+    };
+    assert!(full.contains("printf"), "{full}");
+    assert!(partial.contains("printf"), "{partial}");
+    assert_ne!(partial, full, "{partial}");
+    p.advance(t + Duration::from_millis(1200), &mut s);
+    let snapshot = p.open().unwrap();
+    let view = snapshot.semantic_activity(&tool_id).unwrap();
+    let done = crate::execution::playback_detail(snapshot, &view, &palette, Some(&p), 1)
+        .0
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(done, full);
 }

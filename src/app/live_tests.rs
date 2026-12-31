@@ -578,3 +578,65 @@ fn playing_and_seeking_deliver_the_same_projection_to_every_view() {
     assert_eq!(played.win.views.len(), 2);
     assert_eq!(sought.win.views.len(), 2);
 }
+
+#[test]
+fn live_auto_unfold_targets_the_animating_section_not_a_waiting_hidden_one() {
+    use crate::detail_settings::{SectionKind, SectionState};
+    use serde_json::json;
+    let stamp = |ms: u64| format!("2026-01-01T00:00:{:02}.{:03}Z", ms / 1000, ms % 1000);
+    let rows = [
+        json!({"timestamp":stamp(0),"type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}),
+        json!({"timestamp":stamp(0),"type":"response_item","metadata":{"history_sequence":1},"payload":{"type":"message","role":"user","content":"go"}}),
+        json!({"timestamp":stamp(1000),"type":"response_item","metadata":{"history_sequence":2,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","id":"m1","phase":"commentary","response_id":"r1","content":"AAAAAAAAAAAAAAAAAAAA","duration_ms":1200,"time_to_first_token_ms":200}}),
+        json!({"timestamp":stamp(1000),"type":"response_item","metadata":{"history_sequence":3,"sampled_through_sequence":1},"payload":{"type":"message","role":"assistant","id":"m2","phase":"final_answer","response_id":"r1","content":"BBBBBBBBBBBBBBBBBBBB","duration_ms":1200,"time_to_first_token_ms":200}}),
+        json!({"timestamp":stamp(10000),"type":"world_state"}),
+    ];
+    let mut bytes = String::new();
+    for row in rows {
+        bytes.push_str(&row.to_string());
+        bytes.push('\n');
+    }
+    let dir = crate::temp::TestDir::new("live-auto-unfold-animating");
+    let path = dir.join("recording.jsonl");
+    std::fs::write(&path, bytes).unwrap();
+    for flow in [false, true] {
+        let mut app = App::load_recording("codex", &path).unwrap();
+        app.open_prompt_workspace();
+        app.detail_settings.flow = flow;
+        app.detail_settings
+            .set_section(SectionKind::Progress, SectionState::Open);
+        app.detail_settings
+            .set_section(SectionKind::FinalAnswer, SectionState::Hide);
+        let (_left, right) = two_panes(&mut app, Kind::Wall);
+        app.set_kind_in(right, Kind::Detail);
+        let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        frame(&mut app, &mut terminal);
+        let (_, live) = app.hits.live_buttons[0];
+        click(&mut app, live);
+        frame(&mut app, &mut terminal);
+        let t = Instant::now();
+        app.control_at(PlaybackAction::Toggle, t);
+        app.advance_playback(t + Duration::from_millis(1300));
+        frame(&mut app, &mut terminal);
+        let early = body_text(&app, &terminal, right);
+        assert!(
+            early.contains("Progress") && early.contains("AAAAAAA"),
+            "flow={flow}: progress section should animate first: {early}"
+        );
+        assert!(
+            !early.contains("BBBB"),
+            "flow={flow}: waiting hidden Final Answer revealed early: {early}"
+        );
+        app.advance_playback(t + Duration::from_millis(2000));
+        frame(&mut app, &mut terminal);
+        let later = body_text(&app, &terminal, right);
+        assert!(
+            later.contains("Final Answer") && later.contains("BB"),
+            "flow={flow}: animating hidden Final Answer should auto-unfold: {later}"
+        );
+        assert!(
+            !later.contains(&"B".repeat(20)),
+            "flow={flow}: Final Answer should still be partial: {later}"
+        );
+    }
+}

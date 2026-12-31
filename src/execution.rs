@@ -19,6 +19,8 @@ use std::time::Duration;
 
 mod reveal;
 use reveal::{Reveal, Unit};
+#[cfg(test)]
+pub(crate) const MAX_REVEAL_RECORD_LAG: usize = reveal::MAX_RECORD_LAG;
 
 pub(crate) fn clean(line: &str) -> String {
     line.replace('\t', "    ")
@@ -1048,46 +1050,30 @@ impl FlowCache {
             };
             document.push_metadata_section("Metadata", key, !expanded, &lines);
         }
-        if input.auto_reveal != AutoReveal::Off && input.auto_reveal_place.as_ref() == Some(place) {
-            let frontier = match input.auto_reveal {
-                AutoReveal::Frontier(line) => Some(line),
-                _ => None,
-            };
-            document.apply_detail_settings_with_auto_reveal(
-                input.settings,
-                input.expansion,
-                input.reveals,
-                frontier,
-            );
+        let auto_reveal = if input.auto_reveal != AutoReveal::Off
+            && input.auto_reveal_place.as_ref() == Some(place)
+        {
+            input.auto_reveal
         } else {
-            document.apply_detail_settings_with_reveals(
-                input.settings,
-                input.expansion,
-                input.reveals,
-            );
-        }
-        let mut body = Body {
-            lines: Vec::new(),
-            maps: Vec::new(),
-            reveal: input.player.map(|player| Reveal {
-                player,
+            AutoReveal::Off
+        };
+        let rendered = render_document(
+            document,
+            input.settings,
+            (input.expansion, input.reveals, input.focused, auto_reveal),
+            RevealInput {
+                player: input.player,
                 rate: input.rate,
-                pending: false,
                 activity: None,
                 session: Some(input.session),
-            }),
-            focused_section: input.focused.map(str::to_owned),
-            sections: Vec::new(),
-            current_block: usize::MAX,
-            current_section_kind: None,
-        };
-        body.document(&document);
-        let pending = body.reveal.as_ref().is_some_and(|reveal| reveal.pending);
+            },
+            false,
+        );
         Some(FlowBuiltDoc {
-            lines: body.lines,
-            maps: body.maps,
-            sections: body.sections,
-            pending,
+            lines: rendered.detail.lines,
+            maps: rendered.detail.maps,
+            sections: rendered.detail.sections,
+            pending: rendered.detail.pending,
         })
     }
 
@@ -1488,29 +1474,42 @@ impl FlowCache {
     }
 }
 
-/// Whether the playback reveal for one record/unit group has produced all
-/// `units` of content. Static snapshots count as complete.
-pub(crate) fn reveal_complete(
-    session: &Session,
-    player: &crate::session::playback::Playback,
-    rate: u32,
-    record: usize,
-    unit: document::RevealUnit,
-    units: usize,
-) -> bool {
-    let reveal = Reveal {
-        player,
-        rate,
-        pending: false,
-        activity: None,
-        session: Some(session),
-    };
-    let unit = match unit {
-        document::RevealUnit::Text => Unit::Text,
-        document::RevealUnit::Output => Unit::Output,
-        document::RevealUnit::Lines => Unit::Lines,
-    };
-    reveal.complete(record, unit, units)
+/// Sequential reveal state for one document scan (search visibility), using
+/// the same ordering, pacing and catch-up rules as Detail rendering.
+pub(crate) struct RevealRun<'a> {
+    reveal: Reveal<'a>,
+}
+
+impl<'a> RevealRun<'a> {
+    pub(crate) fn new(
+        session: &'a Session,
+        player: &'a crate::session::playback::Playback,
+        rate: u32,
+    ) -> Self {
+        Self {
+            reveal: Reveal::new(player, rate, None, Some(session)),
+        }
+    }
+
+    pub(crate) fn plan(
+        &mut self,
+        record: usize,
+        unit: document::RevealUnit,
+        units: usize,
+    ) -> bool {
+        self.reveal
+            .plan_group(record, map_unit(unit), units)
+            .complete
+    }
+
+    pub(crate) fn complete_raw(
+        &self,
+        record: usize,
+        unit: document::RevealUnit,
+        units: usize,
+    ) -> bool {
+        self.reveal.complete_raw(record, map_unit(unit), units)
+    }
 }
 
 fn source_lines(text: &str) -> Vec<(usize, &str)> {
@@ -2338,10 +2337,29 @@ struct Body<'a> {
 
 impl Body<'_> {
     fn animate(&mut self, start: usize, record: usize, unit: Unit) -> bool {
-        let complete = if let Some(reveal) = &mut self.reveal {
-            reveal.apply(&mut self.lines, start, record, unit)
-        } else {
+        let Some(reveal) = &mut self.reveal else {
+            return true;
+        };
+        let units = match unit {
+            Unit::Text => self.lines[start..]
+                .iter()
+                .map(|line| {
+                    let text = line.to_string();
+                    unicode_segmentation::UnicodeSegmentation::graphemes(text.as_str(), true)
+                        .count()
+                })
+                .sum(),
+            Unit::Lines => self.lines.len().saturating_sub(start),
+            Unit::Output => 0,
+        };
+        let plan = reveal.plan_group(record, unit, units);
+        let complete = if plan.complete {
             true
+        } else {
+            self.reveal
+                .as_ref()
+                .expect("reveal checked above")
+                .apply_plan(&mut self.lines, start, &plan, unit)
         };
         self.maps.truncate(self.lines.len());
         for (line, map) in self.lines.iter().zip(self.maps.iter_mut()).skip(start) {
@@ -2704,10 +2722,13 @@ impl Body<'_> {
         }
     }
 
-    fn document(&mut self, document: &document::Document) {
+    fn document(&mut self, document: &document::Document) -> Option<String> {
         let mut index = 0usize;
         let mut collapsed = false;
-        let mut last_reveal: Option<(usize, Unit, bool)> = None;
+        let mut groups: Vec<(usize, Unit, bool)> = Vec::new();
+        let mut gates: Vec<DeferredGate> = Vec::new();
+        let mut current_section_key = String::new();
+        let mut animating_section: Option<String> = None;
         while index < document.blocks.len() {
             if let document::BlockKind::Section(title) = &document.blocks[index].kind {
                 let title = title.clone();
@@ -2716,6 +2737,7 @@ impl Body<'_> {
                 collapsed = document.blocks[index].collapsed;
                 self.current_block = document.blocks[index].origin;
                 self.current_section_kind = kind;
+                current_section_key = key.clone();
                 let focused =
                     !key.is_empty() && self.focused_section.as_deref() == Some(key.as_str());
                 let foldable = !key.is_empty();
@@ -2735,23 +2757,22 @@ impl Body<'_> {
                 continue;
             }
             if let Some(gate) = document.blocks[index].gate {
-                if let Some(reveal) = &mut self.reveal {
-                    let unit = match gate.unit {
-                        document::RevealUnit::Text => Unit::Text,
-                        document::RevealUnit::Output => Unit::Output,
-                        document::RevealUnit::Lines => Unit::Lines,
-                    };
-                    let same_group_incomplete =
-                        last_reveal.is_some_and(|(record, last, complete)| {
-                            record == gate.record && last == unit && !complete
-                        });
-                    if same_group_incomplete || !reveal.complete(gate.record, unit, gate.units) {
-                        index += 1;
-                        continue;
-                    }
+                if self.reveal.is_some() {
+                    let unit = map_unit(gate.unit);
+                    let start = self.lines.len();
+                    let origin = document.blocks[index].origin;
+                    self.block(&document.blocks[index].kind, origin);
+                    gates.push(DeferredGate {
+                        start,
+                        end: self.lines.len(),
+                        record: gate.record,
+                        unit,
+                        units: gate.units,
+                    });
+                } else {
+                    let origin = document.blocks[index].origin;
+                    self.block(&document.blocks[index].kind, origin);
                 }
-                let origin = document.blocks[index].origin;
-                self.block(&document.blocks[index].kind, origin);
                 index += 1;
                 continue;
             }
@@ -2770,15 +2791,109 @@ impl Body<'_> {
                 self.block(&document.blocks[index].kind, origin);
                 index += 1;
             }
-            let unit = match spec.unit {
-                document::RevealUnit::Text => Unit::Text,
-                document::RevealUnit::Output => Unit::Output,
-                document::RevealUnit::Lines => Unit::Lines,
-            };
+            let unit = map_unit(spec.unit);
             let complete = self.animate(start, spec.record, unit);
-            last_reveal = Some((spec.record, unit, complete));
+            groups.push((spec.record, unit, complete));
+            if !complete && animating_section.is_none() {
+                animating_section = Some(current_section_key.clone());
+            }
+        }
+
+        let mut removed: Vec<(usize, usize)> = Vec::new();
+        for gate in gates {
+            let complete = match self.reveal.as_ref() {
+                None => true,
+                Some(reveal) => {
+                    let matching: Vec<bool> = groups
+                        .iter()
+                        .filter(|(record, unit, _)| {
+                            *record == gate.record && *unit == gate.unit
+                        })
+                        .map(|(_, _, complete)| *complete)
+                        .collect();
+                    if matching.is_empty() {
+                        reveal.complete_raw(gate.record, gate.unit, gate.units)
+                    } else {
+                        matching.into_iter().all(|complete| complete)
+                    }
+                }
+            };
+            if !complete && gate.start < gate.end {
+                removed.push((gate.start, gate.end));
+            }
+        }
+        if !removed.is_empty() {
+            remove_line_ranges(&mut self.lines, &mut self.maps, &mut self.sections, &mut removed);
+        }
+        if let Some(reveal) = &mut self.reveal {
+            reveal.pending = groups.iter().any(|(_, _, complete)| !complete);
+        }
+        animating_section
+    }
+}
+
+fn map_unit(unit: document::RevealUnit) -> Unit {
+    match unit {
+        document::RevealUnit::Text => Unit::Text,
+        document::RevealUnit::Output => Unit::Output,
+        document::RevealUnit::Lines => Unit::Lines,
+    }
+}
+
+struct DeferredGate {
+    start: usize,
+    end: usize,
+    record: usize,
+    unit: Unit,
+    units: usize,
+}
+
+fn remove_line_ranges(
+    lines: &mut Vec<Line<'static>>,
+    maps: &mut Vec<LineMap>,
+    sections: &mut [DetailSection],
+    ranges: &mut [(usize, usize)],
+) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for &(start, end) in ranges.iter() {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    let removed_before = |index: usize| {
+        merged
+            .iter()
+            .take_while(|(start, _)| *start < index)
+            .map(|(start, end)| (*end).min(index).saturating_sub(*start))
+            .sum::<usize>()
+    };
+    let mut range_index = 0usize;
+    let mut kept_lines = Vec::with_capacity(lines.len());
+    let mut kept_maps = Vec::with_capacity(maps.len());
+    for (index, line) in lines.iter().enumerate() {
+        while range_index < merged.len() && index >= merged[range_index].1 {
+            range_index += 1;
+        }
+        if range_index < merged.len()
+            && index >= merged[range_index].0 && index < merged[range_index].1
+        {
+            continue;
+        }
+        kept_lines.push(line.clone());
+        if let Some(map) = maps.get(index) {
+            kept_maps.push(map.clone());
         }
     }
+    for section in sections.iter_mut() {
+        section.line = section.line.saturating_sub(removed_before(section.line));
+    }
+    *lines = kept_lines;
+    *maps = kept_maps;
 }
 
 pub(crate) fn file(s: &Session, a: &Activity) -> Option<std::path::PathBuf> {
@@ -3130,6 +3245,101 @@ fn apply_section_disclosure(
     }
 }
 
+#[derive(Clone, Copy)]
+struct RevealInput<'a> {
+    player: Option<&'a crate::session::playback::Playback>,
+    rate: u32,
+    activity: Option<&'a Activity>,
+    session: Option<&'a Session>,
+}
+
+impl<'a> RevealInput<'a> {
+    fn reveal(self) -> Option<Reveal<'a>> {
+        self.player
+            .map(|player| Reveal::new(player, self.rate, self.activity, self.session))
+    }
+}
+
+struct RenderedBody {
+    header: Vec<document::SummaryHeaderLine>,
+    detail: GroupedDetail,
+    animating_section: Option<String>,
+}
+
+fn build_rendered_body<'a>(
+    document: &document::Document,
+    focused: Option<&str>,
+    reveal: RevealInput<'a>,
+    with_header: bool,
+) -> RenderedBody {
+    let header = if with_header {
+        document.summary_header_lines()
+    } else {
+        Vec::new()
+    };
+    let mut body = Body {
+        lines: vec![],
+        maps: Vec::new(),
+        reveal: reveal.reveal(),
+        focused_section: focused.map(str::to_owned),
+        sections: Vec::new(),
+        current_block: usize::MAX,
+        current_section_kind: None,
+    };
+    let animating_section = body.document(document);
+    if with_header {
+        let drop = header.len().min(body.lines.len());
+        if drop > 0 {
+            body.lines.drain(0..drop);
+            body.maps.drain(0..drop.min(body.maps.len()));
+            for section in &mut body.sections {
+                section.line = section.line.saturating_sub(drop);
+            }
+        }
+    }
+    let pending = body.reveal.as_ref().is_some_and(|r| r.pending);
+    RenderedBody {
+        header,
+        detail: GroupedDetail {
+            lines: body.lines,
+            maps: body.maps,
+            pending,
+            sections: body.sections,
+        },
+        animating_section,
+    }
+}
+
+fn render_document(
+    mut document: document::Document,
+    settings: &DetailSettings,
+    sections: SectionDisclosure<'_>,
+    reveal: RevealInput<'_>,
+    with_header: bool,
+) -> RenderedBody {
+    if matches!(sections.3, AutoReveal::Frontier(_)) && reveal.player.is_some() {
+        let mut baseline = document.clone();
+        baseline.apply_detail_settings_with_reveals(settings, sections.0, sections.1);
+        let built = build_rendered_body(&baseline, sections.2, reveal, with_header);
+        if built.animating_section.is_some() {
+            return built;
+        }
+        let frontier = match sections.3 {
+            AutoReveal::Frontier(line) => Some(line),
+            _ => None,
+        };
+        document.apply_detail_settings_with_auto_reveal(
+            settings,
+            sections.0,
+            sections.1,
+            frontier,
+        );
+        return build_rendered_body(&document, sections.2, reveal, with_header);
+    }
+    apply_section_disclosure(&mut document, settings, sections);
+    build_rendered_body(&document, sections.2, reveal, with_header)
+}
+
 pub(crate) fn playback_detail(
     s: &Session,
     view: &SemanticActivity<'_>,
@@ -3178,31 +3388,20 @@ pub(crate) fn content_playback_detail_with_settings(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::content(s, view);
+    render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: Some(s.resolved(view.id).expect("activity from current snapshot")),
-            session: None,
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::content(s, view);
-    apply_section_disclosure(&mut document, settings, sections);
-    body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        maps: body.maps,
-        pending,
-        sections: body.sections,
-    }
+            session: Some(s),
+        },
+        false,
+    )
+    .detail
 }
 
 #[allow(dead_code)]
@@ -3235,31 +3434,20 @@ pub(crate) fn grouped_playback_detail_with_settings(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::inference(s, group);
+    render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: Some(s.resolved(view.id).expect("activity from current snapshot")),
-            session: None,
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::inference(s, group);
-    apply_section_disclosure(&mut document, settings, sections);
-    body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        maps: body.maps,
-        pending,
-        sections: body.sections,
-    }
+            session: Some(s),
+        },
+        false,
+    )
+    .detail
 }
 
 pub(crate) fn action_playback_detail_with_settings(
@@ -3271,31 +3459,20 @@ pub(crate) fn action_playback_detail_with_settings(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::action(s, group);
+    render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: Some(s.resolved(view.id).expect("activity from current snapshot")),
-            session: None,
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::action(s, group);
-    apply_section_disclosure(&mut document, settings, sections);
-    body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        maps: body.maps,
-        pending,
-        sections: body.sections,
-    }
+            session: Some(s),
+        },
+        false,
+    )
+    .detail
 }
 
 /// Build one Round Detail document once, returning its compact fixed header
@@ -3310,43 +3487,20 @@ pub(crate) fn round_detail_with_header(
     sections: SectionDisclosure<'_>,
 ) -> (Vec<document::SummaryHeaderLine>, GroupedDetail) {
     let model = round.model();
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::round(s, &round);
+    let rendered = render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: Some(model.activity()),
-            session: None,
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::round(s, &round);
-    apply_section_disclosure(&mut document, settings, sections);
-    let header = document.summary_header_lines();
-    body.document(&document);
-    let drop = header.len().min(body.lines.len());
-    if drop > 0 {
-        body.lines.drain(0..drop);
-        body.maps.drain(0..drop.min(body.maps.len()));
-        for section in &mut body.sections {
-            section.line = section.line.saturating_sub(drop);
-        }
-    }
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    (
-        header,
-        GroupedDetail {
-            lines: body.lines,
-            maps: body.maps,
-            pending,
-            sections: body.sections,
+            session: Some(s),
         },
-    )
+        true,
+    );
+    (rendered.header, rendered.detail)
 }
 
 fn full_usage_text(usage: &semantic::Tokens) -> String {
@@ -3506,31 +3660,20 @@ pub(crate) fn supplementary_playback_detail_with_settings(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::supplementary(s);
+    render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: None,
-            session: None,
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::supplementary(s);
-    apply_section_disclosure(&mut document, settings, sections);
-    body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        maps: body.maps,
-        sections: body.sections,
-        pending,
-    }
+            session: Some(s),
+        },
+        false,
+    )
+    .detail
 }
 
 pub(crate) fn turn_playback_detail_with_settings(
@@ -3542,31 +3685,20 @@ pub(crate) fn turn_playback_detail_with_settings(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::turn(s, &turn);
+    render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: None,
             session: Some(s),
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::turn(s, &turn);
-    apply_section_disclosure(&mut document, settings, sections);
-    body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        maps: body.maps,
-        sections: body.sections,
-        pending,
-    }
+        },
+        false,
+    )
+    .detail
 }
 
 fn turn_duration_metadata(turn: &crate::session::TurnResource<'_>) -> String {
@@ -3688,31 +3820,20 @@ pub(crate) fn execution_playback_detail_with_settings(
     settings: &DetailSettings,
     sections: SectionDisclosure<'_>,
 ) -> GroupedDetail {
-    let mut body = Body {
-        lines: vec![],
-        maps: Vec::new(),
-        reveal: player.map(|player| Reveal {
+    let document = document::execution(s, &execution);
+    render_document(
+        document,
+        settings,
+        sections,
+        RevealInput {
             player,
             rate,
-            pending: false,
             activity: None,
             session: Some(s),
-        }),
-        focused_section: sections.2.map(str::to_owned),
-        sections: Vec::new(),
-        current_block: usize::MAX,
-        current_section_kind: None,
-    };
-    let mut document = document::execution(s, &execution);
-    apply_section_disclosure(&mut document, settings, sections);
-    body.document(&document);
-    let pending = body.reveal.is_some_and(|r| r.pending);
-    GroupedDetail {
-        lines: body.lines,
-        maps: body.maps,
-        sections: body.sections,
-        pending,
-    }
+        },
+        false,
+    )
+    .detail
 }
 
 /// Bounded evidence summary for one semantic Execution and its associated
