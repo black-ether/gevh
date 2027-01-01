@@ -416,10 +416,11 @@ impl App {
             self.send_terminal_key(key);
             return;
         }
-        if self
-            .shortcuts
-            .resolve(key, Scope::Global)
-            .is_some_and(|binding| binding.code == KeyCode::Char('c'))
+        if self.shortcuts.is_quit(key)
+            && !matches!(
+                (key.code, key.modifiers),
+                (KeyCode::Char('c' | 'C'), KeyModifiers::CONTROL)
+            )
         {
             self.request_quit_confirmation();
             return;

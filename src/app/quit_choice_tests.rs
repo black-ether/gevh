@@ -1,7 +1,6 @@
 //! Quit choice: Detach (default focus), Close and Cancel.
 
 use super::*;
-use pane::Kind;
 use ratatui::{backend::TestBackend, Terminal};
 use std::time::{Duration, Instant};
 
@@ -11,6 +10,16 @@ fn key(app: &mut App, code: KeyCode) {
 
 fn ctrl_c(app: &mut App) {
     app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 30);
+}
+
+fn quit_chord(app: &mut App) {
+    app.handle_key(
+        KeyEvent::new(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        30,
+    );
 }
 
 fn draw(app: &mut App) -> String {
@@ -39,9 +48,7 @@ fn click_button(app: &mut App, choice: QuitChoice) {
 }
 
 fn open_quit(app: &mut App) {
-    let pane = app.win.layout.focus();
-    app.set_kind_in(pane, Kind::Wall);
-    ctrl_c(app);
+    quit_chord(app);
 }
 
 fn wait_quiet(app: &mut App, shell: ShellId) {
@@ -76,6 +83,12 @@ fn quit_choice_defaults_to_detach_and_cancel_is_a_noop() {
     app.try_open_shell(&crate::shell::executable()).unwrap();
     let shell = app.focused_shell_id();
     wait_quiet(&mut app, shell);
+
+    ctrl_c(&mut app);
+    assert!(!app.confirm_quit, "Ctrl+C reaches the focused terminal");
+    assert!(!app.quit);
+    assert!(app.ws.shells.contains_key(&shell));
+    assert!(!app.ws.shells.get_mut(&shell).unwrap().exited());
 
     open_quit(&mut app);
     assert!(app.confirm_quit);

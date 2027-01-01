@@ -483,7 +483,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              With these options, single-file output defaults to stdout (also --output -).\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\
              the session (harness-title-transcript.md). Existing files are never overwritten.\n\n\
-             Then use the keys shown on screen (Ctrl+C to quit).\n\n\
+             Then use the keys shown on screen (Ctrl+Shift+Q to quit).\n\n\
              Headless render bench: cargo run --release --bin bench"
         );
         return Ok(());
@@ -736,29 +736,175 @@ mod stop_signal {
     }
 }
 
+fn headless_preference_candidates(
+    paths: &gevh::ApplicationDataPaths,
+    kind: PreferenceKind,
+    include_legacy: bool,
+) -> Vec<std::path::PathBuf> {
+    if include_legacy {
+        return preference_candidates(paths, kind);
+    }
+    vec![match kind {
+        PreferenceKind::Appearance => paths.appearance.clone(),
+        PreferenceKind::Shortcuts => paths.shortcuts.clone(),
+        PreferenceKind::Layout => paths.layout.clone(),
+    }]
+}
+
+fn load_headless_preferences(
+    app: &mut App,
+    paths: Option<&gevh::ApplicationDataPaths>,
+    include_legacy: bool,
+) {
+    let Some(paths) = paths else { return };
+    let candidates =
+        headless_preference_candidates(paths, PreferenceKind::Appearance, include_legacy);
+    match read_preference_candidates(&candidates) {
+        Ok(Some((_, saved))) => app.restore_appearance(&saved),
+        Ok(None) => {}
+        Err(error) => eprintln!("gevh: cannot read appearance preferences: {error}"),
+    }
+    let candidates =
+        headless_preference_candidates(paths, PreferenceKind::Shortcuts, include_legacy);
+    match read_preference_candidates(&candidates) {
+        Ok(Some((_, saved))) if !saved.trim().is_empty() => {
+            app.shortcuts.restore_preferences(&saved);
+        }
+        Ok(_) => {}
+        Err(error) => eprintln!("gevh: cannot read shortcut preferences: {error}"),
+    }
+    let candidates = headless_preference_candidates(paths, PreferenceKind::Layout, include_legacy);
+    match read_preference_candidates(&candidates) {
+        Ok(Some((source, saved))) => {
+            let is_execution =
+                source.file_name().and_then(|name| name.to_str()) == Some("execution-layout.conf");
+            let saved = if is_execution {
+                normalize_execution_layout(&saved)
+            } else {
+                saved
+            };
+            if !saved.trim().is_empty() && app.restore_layout(&saved).is_some() {
+                app.open_restored_terminals();
+            }
+        }
+        Ok(None) => {}
+        Err(error) => eprintln!("gevh: cannot read layout preferences: {error}"),
+    }
+}
+
+#[cfg(test)]
 fn headless_app_with_data_paths(paths: Option<&gevh::ApplicationDataPaths>) -> App {
     let mut app = App::new();
     app.configure_headless_startup();
     if let Some(paths) = paths {
         app.configure_notes_directory(paths.notes.clone());
     }
+    load_headless_preferences(&mut app, paths, false);
     app
 }
 
-fn prepare_headless_app() -> App {
+fn prepare_headless_app() -> (App, Option<gevh::ApplicationDataPaths>) {
     let paths = application_data_paths().ok();
-    headless_app_with_data_paths(paths.as_ref())
+    let mut app = App::new();
+    app.configure_headless_startup();
+    if let Some(paths) = paths.as_ref() {
+        app.configure_notes_directory(paths.notes.clone());
+    }
+    load_headless_preferences(&mut app, paths.as_ref(), true);
+    (app, paths)
 }
 
-fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
+#[derive(Default)]
+struct PreferenceSnapshot {
+    appearance: Option<String>,
+    shortcuts: Option<String>,
+    layout: Option<String>,
+}
+
+impl PreferenceSnapshot {
+    fn capture(app: &App, paths: Option<&gevh::ApplicationDataPaths>) -> Self {
+        if paths.is_none() {
+            return Self::default();
+        }
+        Self {
+            appearance: Some(app.appearance_preferences()),
+            shortcuts: Some(app.shortcuts.preferences()),
+            layout: Some(app.layout_preferences()),
+        }
+    }
+
+    fn persist(
+        &mut self,
+        app: &App,
+        paths: Option<&gevh::ApplicationDataPaths>,
+        quitting_layout: Option<&str>,
+        last_error: &mut Option<String>,
+    ) {
+        let Some(paths) = paths else { return };
+        let appearance = app.appearance_preferences();
+        if self.appearance.as_deref() != Some(appearance.as_str()) {
+            save_preferences_reported(&paths.appearance, &appearance, last_error);
+            self.appearance = Some(appearance);
+        }
+        let shortcuts = app.shortcuts.preferences();
+        if self.shortcuts.as_deref() != Some(shortcuts.as_str()) {
+            save_preferences_reported(&paths.shortcuts, &shortcuts, last_error);
+            self.shortcuts = Some(shortcuts);
+        }
+        let layout = quitting_layout
+            .map(str::to_owned)
+            .unwrap_or_else(|| app.layout_preferences());
+        if self.layout.as_deref() != Some(layout.as_str()) {
+            save_preferences_reported(&paths.layout, &layout, last_error);
+            self.layout = Some(layout);
+        }
+    }
+}
+
+fn run_headless<E: Fn() -> bool>(
+    app: &mut App,
+    app_ipc: &mut AppIpc,
+    stop: E,
+    paths: Option<&gevh::ApplicationDataPaths>,
+    snapshots: &mut PreferenceSnapshot,
+    last_save_error: &mut Option<String>,
+) {
+    let samples = start_metrics();
+    let refresh_interval = Duration::from_millis(250);
+    let mut next_refresh = Instant::now();
+    let mut dirty = false;
     while !app.quit && !stop() {
+        let now = Instant::now();
+        if now >= next_refresh {
+            next_refresh = now + refresh_interval;
+            if let Ok(sample) = samples.try_recv() {
+                if app.system_metrics != sample {
+                    app.system_metrics = sample;
+                    dirty = true;
+                }
+            }
+        }
+        let layout_before = app.layout_preferences();
         let report = app_ipc.dispatch_pending(app);
         if app.quit || stop() {
+            snapshots.persist(
+                app,
+                paths,
+                app.quit.then_some(layout_before.as_str()),
+                last_save_error,
+            );
             break;
         }
-        let dirty = app.tick() || report.handled > 0;
+        dirty |= app.tick() || report.handled > 0;
         let workspace_more_pending = app_ipc.render_workspace(app, dirty);
+        dirty = false;
         app_ipc.publish_terminal_frames(app);
+        snapshots.persist(
+            app,
+            paths,
+            app.quit.then_some(layout_before.as_str()),
+            last_save_error,
+        );
         if app.quit || stop() {
             break;
         }
@@ -766,8 +912,10 @@ fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
             Duration::ZERO
         } else {
             let ipc_poll = app_ipc.poll_interval();
-            app.next_wakeup()
-                .map_or(ipc_poll, |wakeup| wakeup.min(ipc_poll))
+            let wake = app
+                .next_wakeup()
+                .map_or(ipc_poll, |wakeup| wakeup.min(ipc_poll));
+            wake.min(next_refresh.saturating_duration_since(Instant::now()))
         };
         if !poll_for.is_zero() {
             std::thread::sleep(poll_for);
@@ -776,12 +924,21 @@ fn run_headless<E: Fn() -> bool>(app: &mut App, app_ipc: &mut AppIpc, stop: E) {
 }
 
 fn run_headless_process() -> Result<(), Box<dyn std::error::Error>> {
-    let mut app = prepare_headless_app();
+    let (mut app, paths) = prepare_headless_app();
+    let mut snapshots = PreferenceSnapshot::capture(&app, paths.as_ref());
+    let mut last_save_error = None;
     let mut app_ipc = AppIpc::start_headless()?;
     println!("gevh headless instance {}", app_ipc.instance_id());
     io::stdout().flush()?;
     stop_signal::install();
-    run_headless(&mut app, &mut app_ipc, stop_signal::requested);
+    run_headless(
+        &mut app,
+        &mut app_ipc,
+        stop_signal::requested,
+        paths.as_ref(),
+        &mut snapshots,
+        &mut last_save_error,
+    );
     app_ipc.shutdown_with_app(&mut app);
     if let Err(error) = app.flush_all_notes() {
         eprintln!("gevh: cannot save note at shutdown: {error}");
@@ -974,16 +1131,16 @@ fn first_launch_creates_the_shortcut_file_and_later_launches_preserve_it() -> io
     let directory = gevh::temp::TestDir::new("first-launch");
     let path = directory.join("shortcuts.conf");
     let defaults = App::new().shortcuts.preferences();
-    assert!(defaults.contains("Ctrl+c = Ctrl+c\n"));
+    assert!(defaults.contains("Ctrl+Shift+q = Ctrl+Shift+q\n"));
     assert_eq!(load_or_create_preferences(&path, &defaults)?, defaults);
     assert_eq!(std::fs::read_to_string(&path)?, defaults);
     std::fs::write(&path, "")?;
     assert_eq!(load_or_create_preferences(&path, &defaults)?, defaults);
     assert_eq!(std::fs::read_to_string(&path)?, defaults);
-    std::fs::write(&path, "Ctrl+c = F6\n")?;
+    std::fs::write(&path, "Ctrl+Shift+q = F6\n")?;
     assert_eq!(
         load_or_create_preferences(&path, &defaults)?,
-        "Ctrl+c = F6\n"
+        "Ctrl+Shift+q = F6\n"
     );
     drop(directory);
     Ok(())
@@ -1068,7 +1225,7 @@ mod preference_fallback_tests {
         let legacy_path = base.join("appdata/gevh/shortcuts.conf");
         std::fs::create_dir_all(legacy_path.parent().unwrap())?;
         let defaults = App::new().shortcuts.preferences();
-        let legacy = defaults.replace("Ctrl+c = Ctrl+c\n", "Ctrl+c = F6\n");
+        let legacy = defaults.replace("Ctrl+Shift+q = Ctrl+Shift+q\n", "Ctrl+Shift+q = F6\n");
         assert_ne!(legacy, defaults);
         std::fs::write(&legacy_path, &legacy)?;
         let candidates = vec![new_path.clone(), legacy_path.clone()];
@@ -1077,7 +1234,7 @@ mod preference_fallback_tests {
         assert!(!new_path.exists());
         let mut app = App::new();
         app.shortcuts.restore_preferences(&loaded);
-        assert!(app.shortcuts.preferences().contains("Ctrl+c = F6\n"));
+        assert!(app.shortcuts.preferences().contains("Ctrl+Shift+q = F6\n"));
 
         save_preferences(&new_path, &defaults)?;
         assert_eq!(std::fs::read_to_string(&legacy_path)?, legacy);
@@ -1258,6 +1415,97 @@ fn shutdown_cleanup_does_not_overwrite_the_saved_shell_layout() {
         reopened.layout_preferences().contains("terminal"),
         "the persisted layout still has the shell tab"
     );
+}
+
+#[test]
+fn headless_startup_loads_persisted_appearance_shortcuts_and_layout() -> io::Result<()> {
+    let base = gevh::temp::TestDir::new("headless-persisted-state");
+    let root = base.path().join("home").join(".gev").join("gevh");
+    let paths = gevh::ApplicationDataPaths {
+        root: root.clone(),
+        appearance: root.join("appearance.conf"),
+        shortcuts: root.join("shortcuts.conf"),
+        layout: root.join("layout.conf"),
+        notes: root.join("notes"),
+        terminal_recordings: root.join("terminal-recordings"),
+    };
+    std::fs::create_dir_all(&paths.root)?;
+    let mut expected = App::new();
+    expected.configure_headless_startup();
+    expected.restore_appearance("top=false\nhints=false\ntheme=Ocean\n");
+    expected
+        .shortcuts
+        .restore_preferences("Ctrl+Shift+q = F6\n");
+    expected.open_prompt_workspace();
+    let mut preset = App::new();
+    preset.split_focused_layout(gevh::Dir::Horizontal, 0.5);
+    expected
+        .layout_presets
+        .push(("Custom".into(), preset.layout_preferences()));
+    std::fs::write(&paths.appearance, expected.appearance_preferences())?;
+    std::fs::write(&paths.shortcuts, expected.shortcuts.preferences())?;
+    std::fs::write(&paths.layout, expected.layout_preferences())?;
+
+    let loaded = headless_app_with_data_paths(Some(&paths));
+    assert_eq!(
+        loaded.appearance_preferences(),
+        expected.appearance_preferences()
+    );
+    assert_eq!(
+        loaded.shortcuts.preferences(),
+        expected.shortcuts.preferences()
+    );
+    assert_eq!(loaded.layout_preferences(), expected.layout_preferences());
+    drop(base);
+    Ok(())
+}
+
+#[test]
+fn headless_changes_persist_to_the_same_preference_stores() -> io::Result<()> {
+    let base = gevh::temp::TestDir::new("headless-persist-changes");
+    let root = base.path().join("home").join(".gev").join("gevh");
+    let paths = gevh::ApplicationDataPaths {
+        root: root.clone(),
+        appearance: root.join("appearance.conf"),
+        shortcuts: root.join("shortcuts.conf"),
+        layout: root.join("layout.conf"),
+        notes: root.join("notes"),
+        terminal_recordings: root.join("terminal-recordings"),
+    };
+    let mut app = headless_app_with_data_paths(Some(&paths));
+    let mut snapshots = PreferenceSnapshot::capture(&app, Some(&paths));
+    let mut last_error = None;
+    app.restore_appearance("top=false\nhints=false\ntheme=Ocean\n");
+    app.shortcuts.restore_preferences("Ctrl+Shift+q = F6\n");
+    app.split_focused_layout(gevh::Dir::Horizontal, 0.4);
+    let mut preset = App::new();
+    preset.open_prompt_workspace();
+    app.layout_presets
+        .push(("Custom".into(), preset.layout_preferences()));
+    snapshots.persist(&app, Some(&paths), None, &mut last_error);
+    assert!(last_error.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&paths.appearance)?,
+        app.appearance_preferences()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&paths.shortcuts)?,
+        app.shortcuts.preferences()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&paths.layout)?,
+        app.layout_preferences()
+    );
+
+    let loaded = headless_app_with_data_paths(Some(&paths));
+    assert_eq!(
+        loaded.appearance_preferences(),
+        app.appearance_preferences()
+    );
+    assert_eq!(loaded.shortcuts.preferences(), app.shortcuts.preferences());
+    assert_eq!(loaded.layout_preferences(), app.layout_preferences());
+    drop(base);
+    Ok(())
 }
 
 #[test]

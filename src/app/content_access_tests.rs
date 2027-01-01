@@ -709,7 +709,7 @@ fn invalid_removed_and_demo_targets_reject_copy_without_stale_content() {
 }
 
 #[test]
-fn global_ctrl_c_semantics_and_clipboard_copy_remain_unchanged_by_detail_copy() {
+fn global_quit_binding_and_clipboard_copy_remain_unchanged_by_detail_copy() {
     let mut app = App::from_session(load("codex", "codex.jsonl"));
     let pane = app.win.layout.focus();
     app.set_kind_in(pane, pane::Kind::Detail);
@@ -717,6 +717,15 @@ fn global_ctrl_c_semantics_and_clipboard_copy_remain_unchanged_by_detail_copy() 
     frame(&mut app, &mut terminal);
     assert!(!app.hits.detail_copy_buttons.is_empty());
     app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 24);
+    assert!(!app.confirm_quit);
+    assert!(app.take_markdown_copy().is_none());
+    app.handle_key(
+        KeyEvent::new(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ),
+        24,
+    );
     assert!(app.confirm_quit);
     assert!(app.take_markdown_copy().is_none());
     // Existing selection copy API still resolves terminal/rendered selections,

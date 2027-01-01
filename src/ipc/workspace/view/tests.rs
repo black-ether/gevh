@@ -4,7 +4,7 @@ use crate::ipc::protocol::WireError;
 use crate::ipc::tests::runtime_root;
 use crate::ipc::workspace::{frames, Render};
 use crate::ipc::AppIpc;
-use crate::{App, PaneKind, TerminalCreateOptions};
+use crate::{App, TerminalCreateOptions};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{backend::TestBackend, buffer::Buffer, layout::Rect, style::Color};
 
@@ -320,10 +320,12 @@ fn workspace_client_forwards_input_and_preserves_terminal_on_reattach() {
     assert!(fresh.frame_id() > menu.frame_id());
     assert!(app.kind_is_shell());
 
-    app.set_kind(PaneKind::Wall);
-    ipc.render_workspace(&mut app, true);
+    assert!(app.kind_is_shell());
     viewer
-        .send(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .send(key(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ))
         .unwrap();
     until(|| {
         ipc.render_workspace(&mut app, false);
@@ -345,7 +347,10 @@ fn workspace_client_forwards_input_and_preserves_terminal_on_reattach() {
     // Detach is the default focus: Enter releases this viewer while the
     // server, terminal process and emulator screen keep running.
     viewer
-        .send(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .send(key(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ))
         .unwrap();
     until(|| {
         ipc.render_workspace(&mut app, false);
@@ -389,10 +394,12 @@ fn workspace_client_forwards_input_and_preserves_terminal_on_reattach() {
         .any(|row| row.text.contains("KEY_PASTE")));
 
     // Close is reachable from the default Detach focus and stops everything.
-    app.set_kind(PaneKind::Wall);
-    ipc.render_workspace(&mut app, true);
+    assert!(app.kind_is_shell());
     viewer
-        .send(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .send(key(
+            KeyCode::Char('Q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ))
         .unwrap();
     until(|| {
         ipc.render_workspace(&mut app, false);

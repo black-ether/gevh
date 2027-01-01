@@ -6586,13 +6586,17 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
 
     let ctrl = KeyModifiers::CONTROL;
     let alt = KeyModifiers::ALT;
+    let shift = KeyModifiers::SHIFT;
     let none = KeyModifiers::NONE;
     let hint = |code, modifiers| app.shortcuts.hint(code, modifiers);
     let mut hints = vec![(hint(F(12), none), "Settings")];
     let kind = app.kind_in(app.win.layout.focus());
-    if !matches!(kind, Kind::Shell(_) | Kind::Notepad | Kind::Empty) {
-        hints.push((hint(Char('c'), ctrl), "Quit"));
-        if !matches!(kind, Kind::Wall | Kind::SessionTab(_) | Kind::Empty) {
+    if !matches!(kind, Kind::Notepad | Kind::Empty) {
+        hints.push((hint(Char('q'), ctrl.union(shift)), "Quit"));
+        if !matches!(
+            kind,
+            Kind::Wall | Kind::SessionTab(_) | Kind::Shell(_) | Kind::Empty
+        ) {
             hints.push((hint(Esc, none), "Return to Session"));
         }
     }

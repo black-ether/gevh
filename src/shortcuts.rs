@@ -176,11 +176,24 @@ impl Shortcuts {
             if let (Some(original), Some(key)) =
                 (Chord::from_config(original), Chord::from_config(key))
             {
-                if let Some(index) = self
+                let legacy_quit = Chord(KeyCode::Char('c'), KeyModifiers::CONTROL);
+                let index = self
                     .bindings
                     .iter()
                     .position(|binding| binding.original == original)
-                {
+                    .or_else(|| {
+                        // Old files used Ctrl+c as Quit's original key. Migrate
+                        // customized bindings but drop the old default so
+                        // Ctrl+C never quits gevh again.
+                        (original == legacy_quit && key != legacy_quit)
+                            .then(|| {
+                                self.bindings
+                                    .iter()
+                                    .position(|binding| binding.label == "Quit")
+                            })
+                            .flatten()
+                    });
+                if let Some(index) = index {
                     keys[index] = key;
                 }
             }
@@ -203,6 +216,7 @@ impl Shortcuts {
         const N: KeyModifiers = KeyModifiers::NONE;
         const C: KeyModifiers = KeyModifiers::CONTROL;
         const A: KeyModifiers = KeyModifiers::ALT;
+        const S: KeyModifiers = KeyModifiers::SHIFT;
         let bindings = [
             (Settings, "Open settings", F(12), N),
             (Global, "New shell", Char('r'), C),
@@ -228,7 +242,7 @@ impl Shortcuts {
             (Prompt, "Delete before cursor", Backspace, N),
             (Prompt, "Delete word before cursor", Backspace, C),
             (Prompt, "Delete after cursor", Delete, N),
-            (Global, "Quit", Char('c'), C),
+            (Global, "Quit", Char('q'), C.union(S)),
             (Local, "Show Turn wall", Char('1'), N),
             (Local, "Show Round wall", Char('2'), N),
             (Local, "Show Execution wall", Char('3'), N),
@@ -291,6 +305,13 @@ impl Shortcuts {
     pub fn is_bound(&self, key: KeyEvent) -> bool {
         let chord = Chord::from_key(key);
         self.bindings.iter().any(|binding| binding.key == chord)
+    }
+
+    pub fn is_quit(&self, key: KeyEvent) -> bool {
+        let chord = Chord::from_key(key);
+        self.bindings.iter().any(|binding| {
+            binding.label == "Quit" && binding.scope == Scope::Global && binding.key == chord
+        })
     }
 
     pub fn resolve(&self, key: KeyEvent, scope: Scope) -> Option<KeyEvent> {

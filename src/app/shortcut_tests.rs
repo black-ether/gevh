@@ -12,17 +12,28 @@ fn shell_owns_interrupt_and_escape_until_ctrl_g() {
     let shell = pane::Kind::Shell(shell_id);
     app.set_kind(shell);
     let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    let quit = KeyEvent::new(
+        KeyCode::Char('Q'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
     app.handle_key(ctrl_c, 5);
     assert!(!app.confirm_quit);
     assert!(!app.quit);
     app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 5);
     assert!(!app.confirm_quit);
     assert_eq!(app.kind(), shell);
-    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL), 5);
-    app.handle_key(ctrl_c, 5);
+    app.handle_key(quit, 5);
     assert!(app.confirm_quit);
+    assert!(!app.quit);
     app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 5);
     assert!(app.quit);
+
+    let mut wall = App::new();
+    wall.set_kind(pane::Kind::Wall);
+    wall.handle_key(ctrl_c, 5);
+    assert!(!wall.confirm_quit, "Ctrl+C never quits gevh");
+    wall.handle_key(quit, 5);
+    assert!(wall.confirm_quit);
 }
 
 #[test]
@@ -147,8 +158,10 @@ fn settings_rebinds_a_shortcut_and_rejects_duplicates() {
     app.handle_key(press(KeyCode::Char('y')), 5);
     assert!(app.quit);
     assert_eq!(
-        app.shortcuts
-            .hint(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        app.shortcuts.hint(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ),
         "F6"
     );
 
@@ -166,4 +179,44 @@ fn settings_rebinds_a_shortcut_and_rejects_duplicates() {
     assert!(reopened.confirm_quit);
     reopened.handle_key(press(KeyCode::Char('y')), 5);
     assert!(reopened.quit);
+}
+
+#[test]
+fn shipped_default_quit_binding_is_ctrl_shift_q_and_ctrl_c_never_quits() {
+    let mut app = App::new();
+    assert!(
+        app.shortcuts
+            .preferences()
+            .contains("Ctrl+Shift+q = Ctrl+Shift+q\n")
+    );
+    assert!(!app.shortcuts.preferences().contains("Ctrl+c = Ctrl+c\n"));
+    let quit = KeyEvent::new(
+        KeyCode::Char('Q'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
+    app.handle_key(quit, 5);
+    assert!(app.confirm_quit);
+    assert!(!app.quit);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 5);
+    app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), 5);
+    assert!(!app.confirm_quit);
+    assert!(!app.quit);
+}
+
+#[test]
+fn legacy_shortcuts_migrate_custom_quit_but_drop_ctrl_c_default() {
+    let mut migrated = App::new();
+    migrated.shortcuts.restore_preferences(
+        "Ctrl+c = Ctrl+c\nCtrl+Shift+q = Ctrl+Shift+q\nF12 = F12\n",
+    );
+    assert!(
+        migrated
+            .shortcuts
+            .preferences()
+            .contains("Ctrl+Shift+q = Ctrl+Shift+q\n")
+    );
+    migrated.shortcuts.restore_preferences("Ctrl+c = F6\n");
+    assert!(migrated.shortcuts.preferences().contains("Ctrl+Shift+q = F6\n"));
+    migrated.handle_key(KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE), 5);
+    assert!(migrated.confirm_quit);
 }

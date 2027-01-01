@@ -213,8 +213,8 @@ gaps indicate skipped frames. A final frame and `terminal_exited`, a
 `server_stopping` notice, or Ctrl+C ends the command with exit 0.
 `gevh attach` opens a running headless workspace with one viewer. The latest
 resize sets the workspace size. Attach never starts an instance. Add a
-selector to view one terminal. Press Ctrl+] to detach. Headless settings use
-defaults and changes last for the session.
+selector to view one terminal. Press Ctrl+] to detach. Headless settings,
+shortcuts and layout load from persisted stores, and changes persist.
 `server stop` stops one running gevh instance after terminating all terminals it
 owns and removing its IPC descriptor. With no selector it requires exactly one
 running instance and rejects multiple instances as ambiguous, naming them; a
@@ -2741,8 +2741,8 @@ Open the fullscreen workspace of a running headless instance, or supply a
 selector to open a single running terminal. Attach sends keyboard, mouse and
 paste input. A workspace accepts one viewer, and the latest resize sets its
 size. Press Ctrl+] to detach and leave the workspace running at that size.
-Attach never starts an instance. Headless settings start with defaults, and
-settings and layout changes last for the session and are not persisted.
+Attach never starts an instance. Headless settings, shortcuts and layout load
+from persisted stores, and changes made while attached persist.
 ";
 
 fn resolve_workspace_instance(
@@ -5682,9 +5682,8 @@ mod events_parse_tests {
         for expected in [
             "attach [--instance",
             "attach <selector>",
-            "defaults",
-            "for the session",
-            "not persisted",
+            "persisted stores",
+            "changes made while attached persist",
         ] {
             assert!(help.contains(expected));
         }

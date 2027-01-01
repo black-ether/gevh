@@ -457,7 +457,11 @@ fn unsaved_notes_are_protected_on_tab_pane_and_quit() {
     app.handle_paste("remember me");
     let note = app.tab_id_for_kind(left, pane::Kind::Notepad).unwrap();
     app.set_kind_in(left, pane::Kind::Wall);
-    ctrl(&mut app, 'c');
+    key(
+        &mut app,
+        KeyCode::Char('Q'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    );
     assert!(app.confirm_quit);
     let dialog = draw_text(&mut app, 100, 24);
     assert!(dialog.contains("unsaved note"), "{dialog}");
