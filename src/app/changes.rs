@@ -1072,6 +1072,15 @@ mod tests {
             app.editor_mode = EditorMode::Custom;
             app.editor_path = script.to_string_lossy().into_owned();
         }
+        // Windows has no fake-editor script; without this the test would
+        // fall back to the Default editor and `cmd /C start` would pop a
+        // real "Windows cannot find …" dialog once the temp repo is
+        // cleaned up. `where` spawns, exits, and opens nothing.
+        #[cfg(not(unix))]
+        {
+            app.editor_mode = EditorMode::Custom;
+            app.editor_path = "where".to_owned();
+        }
         let click = |app: &mut App, x: u16, y: u16| {
             app.handle_mouse(
                 crossterm::event::MouseEvent {
