@@ -1,8 +1,8 @@
 Agent: Codex
 Start time: 2027-01-01T11:32:43+08:00
-End time: 2027-01-01T12:42:59.1615097+08:00
+End time: 2027-01-01T13:03:43.2998939+08:00
 
-- Outcome: Implemented and verified ordered narration, transcript selectors, and round metrics on feat/ui-redesign-3a.
+- Outcome: Accepted after real-session verification. Implementation commit ece16ad is on feat/ui-redesign-3a.
 
 ## Requirements checklist
 
@@ -35,8 +35,13 @@ End time: 2027-01-01T12:42:59.1615097+08:00
 - A wider Windows library run before the empty-layout fix had 34 failures, chiefly terminal startup and IPC timeouts. The imported-layout check passed after the fix. The Context assertion passed in isolation, and a representative PowerShell terminal test still timed out in isolation.
 - Release binary size: 9,128,960 bytes before and 9,289,728 bytes after (+160,768 bytes). Staged whitespace check passed.
 
+- Real Gev session `18f68c50ec4950a0` passed read-only acceptance on `ece16ad`. All seven responses had valid v1 metadata and exact UTF-8 range extraction. The export matched recorded frame order and five native batches, including one two-call batch. All seven block selectors matched the full export. `latest` returned `t2-r4-b1`. `t1-answer` and `t2-answer` followed the recorded answer request IDs, and `answer` returned `t2-answer` from `t2-r5`. Both answers matched in Markdown and NDJSON, including four blank-line separators in the second answer. Duration and usage matched all seven request-end records. The session had no tied frames, unavailable-text markers, or partial captures. Original event and response file hashes were unchanged.
+
 ## Left over
 
-The full Windows library suite remains unverified after the final edit. No CI run was polled. Task-owned scratch was removed. All task changes are included in the closing commit, with a clean working tree on `feat/ui-redesign-3a`.
+- Accepted historical Gev limitation. The answer selectors return no answer for recordings without `turn_end.answer_request_id`, even when the legacy default export includes readable answer text. No fallback was added.
+- Accepted historical Codex limitation. In rollout `259328f72f08`, turn 2 has 71 projected rounds and 42 without attributed usage. The 41 ambiguous usage records carry response IDs absent from the corresponding outputs and no sampling cutoffs. The duplicate accounting events do not identify the output. Usage remains unavailable where attribution is ambiguous.
+
+The full Windows library suite remains unverified after the final edit. No CI run was polled. Task-owned scratch was removed. Final acceptance closeout updates only this archived record. The working tree is clean after the closeout commit.
 
 ## Original prompt
