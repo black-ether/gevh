@@ -385,6 +385,8 @@ pub struct HitRects {
     pub wall_bodies: Vec<(crate::bsp::PaneId, Rect)>,
     /// In-pane loading indicator rectangle drawn last frame.
     pub loading: Option<Rect>,
+    /// Buttons of the quit choice popup.
+    pub(crate) quit_buttons: Vec<(QuitChoice, Rect)>,
     /// Buttons of the running-terminal replacement confirmation popup.
     pub(crate) terminal_replace_buttons: Vec<(TerminalReplaceChoice, Rect)>,
     /// Buttons of the Notepad conflict/unavailable resolution popup.
@@ -460,6 +462,7 @@ impl HitRects {
             && self.pane_rects == other.pane_rects
             && self.panel == other.panel
             && self.wall_bodies == other.wall_bodies
+            && self.quit_buttons == other.quit_buttons
             && self.terminal_replace_buttons == other.terminal_replace_buttons
             && self.note_conflict_buttons == other.note_conflict_buttons
             && self.changes_tiles == other.changes_tiles
@@ -594,6 +597,32 @@ pub(crate) struct TabMenuRow {
     pub(crate) label: String,
     pub(crate) action: TabMenuAction,
     pub(crate) submenu: bool,
+}
+
+/// Focused choice in the quit popup. Detach is the default focus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuitChoice {
+    Detach,
+    Close,
+    Cancel,
+}
+
+impl QuitChoice {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::Detach => Self::Close,
+            Self::Close => Self::Cancel,
+            Self::Cancel => Self::Detach,
+        }
+    }
+
+    pub(crate) fn previous(self) -> Self {
+        match self {
+            Self::Detach => Self::Cancel,
+            Self::Cancel => Self::Close,
+            Self::Close => Self::Detach,
+        }
+    }
 }
 
 /// Focused button in the running-terminal replacement confirmation popup.
@@ -847,6 +876,8 @@ pub struct App {
     pub(crate) feedback: Option<String>,
     pub quit: bool,
     pub confirm_quit: bool,
+    pub(crate) quit_focus: QuitChoice,
+    pub(crate) detach_requested: bool,
     pub(crate) pending_discard: Option<PendingDiscard>,
     pub layout_menu: Option<usize>,
     pub layout_name: Option<CustomShell>,
@@ -1316,6 +1347,8 @@ impl App {
             feedback: None,
             quit: false,
             confirm_quit: false,
+            quit_focus: QuitChoice::Detach,
+            detach_requested: false,
             pending_discard: None,
             pending_terminal_replace: None,
             note_conflict: None,
@@ -3202,6 +3235,8 @@ mod pane_lifecycle_tests;
 mod playback_tests;
 #[cfg(test)]
 mod question_tests;
+#[cfg(test)]
+mod quit_choice_tests;
 #[cfg(test)]
 mod recording_browser_tests;
 #[cfg(test)]

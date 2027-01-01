@@ -999,9 +999,16 @@ fn panel_tabs_survive_a_relaunch() {
 }
 
 #[test]
-fn enter_accepts_quit_confirmation() {
+fn enter_defaults_to_detach_and_close_needs_selection() {
     let mut app = App::new();
     app.confirm_quit = true;
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
+    assert!(app.take_detach_request());
+    assert!(!app.quit);
+    assert!(!app.confirm_quit);
+
+    app.confirm_quit = true;
+    app.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), 20);
     app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20);
     assert!(app.quit);
     assert!(!app.confirm_quit);

@@ -213,8 +213,12 @@ impl Connection {
         let reader = thread::Builder::new()
             .name("gevh-workspace-frames".into())
             .spawn(move || {
-                let end = read_stream(reader_stream.as_ref(), &instance, size, &reader_mailbox)
-                    .map_or_else(AttachEnd::Error, |_| AttachEnd::Stopping);
+                let end =
+                    match read_stream(reader_stream.as_ref(), &instance, size, &reader_mailbox) {
+                        Ok(StreamEnd::Stopping) => AttachEnd::Stopping,
+                        Ok(StreamEnd::Detached) => AttachEnd::Detached,
+                        Err(error) => AttachEnd::Error(error),
+                    };
                 reader_mailbox.set_end(end);
             })?;
         Ok(Self {
@@ -498,12 +502,17 @@ impl Apply {
     }
 }
 
+enum StreamEnd {
+    Stopping,
+    Detached,
+}
+
 fn read_stream(
     stream: &dyn LocalStream,
     instance: &InstanceId,
     size: Geometry,
     mailbox: &Mailbox,
-) -> Result<(), ClientError> {
+) -> Result<StreamEnd, ClientError> {
     #[derive(Deserialize)]
     struct Sequence {
         seq: u64,
@@ -535,7 +544,10 @@ fn read_stream(
             "keyframe" | "delta" => apply.frame(&kind, &body, mailbox),
             "effect" => apply.effect(&body, mailbox)?,
             "server_stopping" if apply.frame_id() > 0 && apply.frame_id() >= apply.effect_frame => {
-                return Ok(());
+                return Ok(StreamEnd::Stopping);
+            }
+            "detached" if apply.frame_id() > 0 && apply.frame_id() >= apply.effect_frame => {
+                return Ok(StreamEnd::Detached);
             }
             _ => return Err(malformed("invalid workspace stream message")),
         }

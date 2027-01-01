@@ -147,7 +147,7 @@ impl App {
             return;
         }
         if self.win.layout.pane_count() <= 1 {
-            self.confirm_quit = true;
+            self.request_quit_confirmation();
             return;
         }
         if self.pane_has_unsaved_notepad(pane) {
@@ -206,7 +206,7 @@ impl App {
             (active, shells, sessions)
         };
         if !self.win.layout.close(focused) {
-            self.confirm_quit = true;
+            self.request_quit_confirmation();
             return;
         }
         if let Some(strip) = self.win.tabs.remove(&focused) {

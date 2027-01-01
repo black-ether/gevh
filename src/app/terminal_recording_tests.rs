@@ -787,7 +787,7 @@ fn cancel_does_not_finalize_and_confirm_exit_finalizes_attached_and_detached() {
     app.confirm_quit = true;
     app.handle_key(
         crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyCode::Char('y'),
             crossterm::event::KeyModifiers::NONE,
         ),
         24,

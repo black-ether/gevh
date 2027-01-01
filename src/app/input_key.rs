@@ -376,15 +376,7 @@ impl App {
             return;
         }
         if self.confirm_quit {
-            match (key.code, key.modifiers) {
-                (KeyCode::Enter | KeyCode::Char('y'), KeyModifiers::NONE) => {
-                    self.accept_quit_confirmation();
-                }
-                (KeyCode::Char('n') | KeyCode::Esc, KeyModifiers::NONE) => {
-                    self.cancel_quit_confirmation();
-                }
-                _ => {}
-            }
+            self.handle_quit_key(key);
             return;
         }
         if self.pending_discard.is_some() {
@@ -429,7 +421,7 @@ impl App {
             .resolve(key, Scope::Global)
             .is_some_and(|binding| binding.code == KeyCode::Char('c'))
         {
-            self.confirm_quit = true;
+            self.request_quit_confirmation();
             return;
         }
 

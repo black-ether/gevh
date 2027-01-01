@@ -247,6 +247,14 @@ impl Options {
         App::load_recording(adapter, path).map(Some)
     }
 
+    fn is_plain_default(&self) -> bool {
+        self.source.is_none()
+            && self.gev.is_none()
+            && !self.stress
+            && !self.no_osc8
+            && !self.watch_codex
+    }
+
     fn load_nonblocking(&self) -> io::Result<Option<App>> {
         if self.gev.is_some() {
             return Ok(Some(App::from_session(Default::default())));
@@ -533,6 +541,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let markdown = session.markdown().transcript();
         let saved = gevh::export::write_new_markdown(&destination, &markdown)?;
         println!("wrote {} ({} bytes)", saved.display(), markdown.len());
+        return Ok(());
+    }
+    if options.is_plain_default() {
+        if !std::io::IsTerminal::is_terminal(&io::stdout()) {
+            eprintln!("gevh needs a real terminal on stdout; run it directly, not piped.");
+            return Ok(());
+        }
+        let code = gevh::ipc::run_default_workspace();
+        if code != 0 {
+            std::process::exit(code);
+        }
         return Ok(());
     }
     let session = options.load_nonblocking()?;
@@ -1221,7 +1240,7 @@ fn shutdown_cleanup_does_not_overwrite_the_saved_shell_layout() {
     app.confirm_quit = true;
     app.handle_key(
         crossterm::event::KeyEvent::new(
-            crossterm::event::KeyCode::Enter,
+            crossterm::event::KeyCode::Char('y'),
             crossterm::event::KeyModifiers::NONE,
         ),
         20,
@@ -1520,6 +1539,9 @@ where
                     dirty = true;
                 }
                 _ => {}
+            }
+            if app.take_detach_request() {
+                app.quit = true;
             }
             if let (true, Some(path), Some(saved)) =
                 (check_layout, preferences, &mut saved_appearance)

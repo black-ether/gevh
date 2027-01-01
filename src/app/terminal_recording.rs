@@ -127,12 +127,90 @@ impl App {
         changed
     }
 
+    pub(crate) fn request_quit_confirmation(&mut self) {
+        self.confirm_quit = true;
+        self.quit_focus = QuitChoice::Detach;
+    }
+
+    /// Consume a Detach choice from the quit popup. A workspace host turns
+    /// this into viewer detachment; a local window exits instead.
+    pub fn take_detach_request(&mut self) -> bool {
+        std::mem::take(&mut self.detach_requested)
+    }
+
     pub(crate) fn cancel_quit_confirmation(&mut self) {
         self.confirm_quit = false;
+        self.quit_focus = QuitChoice::Detach;
         self.pending_discard = None;
         self.note_conflict = None;
         self.quit_retention_triggered = false;
         self.quit_after_save_failure = false;
+    }
+
+    pub(crate) fn respond_quit_choice(&mut self, choice: QuitChoice) {
+        match choice {
+            QuitChoice::Cancel => self.cancel_quit_confirmation(),
+            QuitChoice::Detach => {
+                self.cancel_quit_confirmation();
+                self.detach_requested = true;
+            }
+            QuitChoice::Close => {
+                self.quit_focus = QuitChoice::Close;
+                self.accept_quit_confirmation();
+                if self.confirm_quit {
+                    self.quit_focus = QuitChoice::Close;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_quit_key(&mut self, key: KeyEvent) -> bool {
+        if !self.confirm_quit {
+            return false;
+        }
+        match (key.code, key.modifiers) {
+            (KeyCode::Esc | KeyCode::Char('n' | 'N'), KeyModifiers::NONE) => {
+                self.cancel_quit_confirmation();
+            }
+            (KeyCode::Char('y' | 'Y'), KeyModifiers::NONE) => {
+                self.respond_quit_choice(QuitChoice::Close);
+            }
+            (KeyCode::Char('d' | 'D'), KeyModifiers::NONE) => {
+                self.respond_quit_choice(QuitChoice::Detach);
+            }
+            (KeyCode::Char('c' | 'C'), KeyModifiers::NONE) => {
+                self.respond_quit_choice(QuitChoice::Close);
+            }
+            (KeyCode::Left | KeyCode::BackTab, _) => {
+                self.quit_focus = self.quit_focus.previous();
+            }
+            (KeyCode::Right | KeyCode::Tab, _) => {
+                self.quit_focus = self.quit_focus.next();
+            }
+            (KeyCode::Enter, KeyModifiers::NONE) => {
+                self.respond_quit_choice(self.quit_focus);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn handle_quit_mouse(&mut self, m: MouseEvent) -> bool {
+        if !self.confirm_quit {
+            return false;
+        }
+        if m.kind == MouseEventKind::Down(MouseButton::Left) {
+            let point = (m.column, m.row).into();
+            if let Some(&(choice, _)) = self
+                .hits
+                .quit_buttons
+                .iter()
+                .find(|(_, rect)| rect.contains(point))
+            {
+                self.respond_quit_choice(choice);
+            }
+        }
+        true
     }
 
     /// Accepting application exit flushes pending note saves first. If a save
@@ -148,6 +226,7 @@ impl App {
                 Ok(()) => {}
                 Err((tab, NoteSaveError::Conflict { kind, disk, .. })) => {
                     self.confirm_quit = true;
+                    self.quit_focus = QuitChoice::Close;
                     self.open_note_conflict(
                         tab,
                         kind,
@@ -162,6 +241,7 @@ impl App {
                 Err((_, error)) => {
                     self.quit_after_save_failure = true;
                     self.confirm_quit = true;
+                    self.quit_focus = QuitChoice::Close;
                     self.feedback = Some(format!(
                         "Cannot save notes at quit · {} · confirm quit again to discard",
                         error.message()

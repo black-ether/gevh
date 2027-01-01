@@ -31,7 +31,8 @@ pub(crate) use transport::{
 
 pub use app::{AppIpc, DispatchReport, APP_IPC_POLL_INTERVAL, MAX_DISPATCH_PER_ITERATION};
 pub use cli::{
-    parse_terminal_command, run_attach_cli, run_terminal_cli, run_terminal_cli_with, terminal_help,
+    parse_terminal_command, run_attach_cli, run_default_workspace, run_terminal_cli,
+    run_terminal_cli_with, terminal_help,
     CliConfig, CliParseError, TerminalCommand, EXIT_DISCOVERY, EXIT_INPUT_CANCELLED,
     EXIT_INPUT_FAILED, EXIT_INPUT_REJECTED, EXIT_INPUT_UNKNOWN, EXIT_NO_INSTANCES,
     EXIT_NO_TERMINALS, EXIT_OK, EXIT_RECORDING_DISABLED, EXIT_RECORDING_FAILED,

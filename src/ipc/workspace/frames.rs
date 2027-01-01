@@ -356,6 +356,9 @@ enum Message<'a> {
     ServerStopping {
         seq: u64,
     },
+    Detached {
+        seq: u64,
+    },
 }
 
 #[derive(Serialize)]
@@ -402,4 +405,8 @@ pub(in crate::ipc) fn clipboard(
 
 pub(in crate::ipc) fn stopping(seq: u64) -> Result<Vec<u8>, WireError> {
     Message::ServerStopping { seq }.encode()
+}
+
+pub(in crate::ipc) fn detached(seq: u64) -> Result<Vec<u8>, WireError> {
+    Message::Detached { seq }.encode()
 }

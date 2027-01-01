@@ -1269,10 +1269,12 @@ pub(crate) trait TestAutoStartProcess {
 }
 
 #[cfg(test)]
+type TestAutoStartSpawnFn =
+    dyn Fn(&Path, &Path) -> io::Result<Box<dyn TestAutoStartProcess>> + Send + Sync;
+
+#[cfg(test)]
 #[derive(Clone)]
-pub(crate) struct TestAutoStartSpawn(
-    pub(crate) Arc<dyn Fn(&Path, &Path) -> io::Result<Box<dyn TestAutoStartProcess>> + Send + Sync>,
-);
+pub(crate) struct TestAutoStartSpawn(pub(crate) Arc<TestAutoStartSpawnFn>);
 
 #[cfg(test)]
 impl std::fmt::Debug for TestAutoStartSpawn {
@@ -2888,6 +2890,7 @@ pub(crate) fn report_attach_outcome(
             let _ = writeln!(err, "gevh: server stopping");
             EXIT_OK
         }
+        Ok(Some(AttachEnd::Detached)) => EXIT_OK,
         Ok(Some(AttachEnd::Error(error))) | Err(error) => {
             if matches!(&error, ClientError::Io(error) if io_is_reset(error)) {
                 let _ = writeln!(
@@ -3505,16 +3508,13 @@ fn write_auto_start_timeout_error<E: Write>(
     if let Some(error) = last_discovery_error {
         detail.push_str(&format!("; last discovery error: {error}"));
     }
-    match process.try_wait() {
-        Ok(Some(status)) => {
-            let _ = writeln!(
-                err,
-                "gevh: auto-started headless server (pid {pid}) exited during startup ({status}){detail}; log: {}",
-                log_path.display()
-            );
-            return EXIT_REQUEST;
-        }
-        _ => {}
+    if let Ok(Some(status)) = process.try_wait() {
+        let _ = writeln!(
+            err,
+            "gevh: auto-started headless server (pid {pid}) exited during startup ({status}){detail}; log: {}",
+            log_path.display()
+        );
+        return EXIT_REQUEST;
     }
     let kill_result = process.kill();
     let exited_after_kill =
@@ -3567,6 +3567,7 @@ fn wait_for_auto_started_server<E: Write>(
     root: &Path,
     log_path: &Path,
     process: &mut ServerProcess,
+    label: &str,
     err: &mut E,
 ) -> Result<DiscoveredInstance, i32> {
     let timeout = auto_start_timeout(config);
@@ -3621,7 +3622,7 @@ fn wait_for_auto_started_server<E: Write>(
                         .find(|instance| instance.descriptor().pid == pid)
                     {
                         if outcome.live.len() > 1 {
-                            write_new_ambiguous_error(&outcome.live, err);
+                            write_auto_start_ambiguous_error(&outcome.live, label, err);
                             terminate_spawned_process(process);
                             return Err(EXIT_USAGE);
                         }
@@ -3660,7 +3661,11 @@ fn wait_for_auto_started_server<E: Write>(
     }
 }
 
-fn write_new_ambiguous_error<E: Write>(live: &[DiscoveredInstance], err: &mut E) {
+fn write_auto_start_ambiguous_error<E: Write>(
+    live: &[DiscoveredInstance],
+    label: &str,
+    err: &mut E,
+) {
     let ids = live
         .iter()
         .map(|instance| instance.instance_id().to_string())
@@ -3668,13 +3673,18 @@ fn write_new_ambiguous_error<E: Write>(live: &[DiscoveredInstance], err: &mut E)
         .join(", ");
     let _ = writeln!(
         err,
-        "gevh: terminal new is ambiguous; matches {} running instances ({ids})",
+        "gevh: {label} is ambiguous; matches {} running instances ({ids})",
         live.len()
     );
 }
 
+fn write_new_ambiguous_error<E: Write>(live: &[DiscoveredInstance], err: &mut E) {
+    write_auto_start_ambiguous_error(live, "terminal new", err);
+}
+
 fn auto_start_headless<E: Write>(
     config: &CliConfig,
+    label: &str,
     err: &mut E,
 ) -> Result<(DiscoveredInstance, bool), i32> {
     let root = configured_runtime_root(config);
@@ -3702,10 +3712,7 @@ fn auto_start_headless<E: Write>(
             });
         }
     };
-    let discovery = match discover_for_cli(config, err) {
-        Ok(discovery) => discovery,
-        Err(code) => return Err(code),
-    };
+    let discovery = discover_for_cli(config, err)?;
     if let Some(incomplete) = discovery.incomplete {
         write_incomplete_line(err, incomplete);
     }
@@ -3742,9 +3749,43 @@ fn auto_start_headless<E: Write>(
             return Err(EXIT_REQUEST);
         }
     };
-    let instance = wait_for_auto_started_server(config, &root, &log_path, &mut process, err)?;
+    let instance = wait_for_auto_started_server(config, &root, &log_path, &mut process, label, err)?;
     drop(process);
     Ok((instance, true))
+}
+
+pub(crate) fn ensure_default_workspace_server<E: Write>(
+    config: &CliConfig,
+    err: &mut E,
+) -> Result<DiscoveredInstance, i32> {
+    let (instance, spawned) = auto_start_headless(config, "gevh", err)?;
+    if spawned {
+        let log_path = configured_runtime_root(config).join(HEADLESS_LOG_FILE);
+        let _ = writeln!(
+            err,
+            "gevh: auto-started headless server {} (log: {})",
+            instance.instance_id(),
+            log_path.display()
+        );
+    }
+    Ok(instance)
+}
+
+/// Launch the default persistent workspace: ensure a headless server exists
+/// (auto-starting one with the shared auto-start mechanism when absent), then
+/// attach its workspace viewer.
+pub fn run_default_workspace() -> i32 {
+    let config = CliConfig::default();
+    let stderr = io::stderr();
+    let mut err = stderr.lock();
+    let instance = match ensure_default_workspace_server(&config, &mut err) {
+        Ok(instance) => instance,
+        Err(code) => return code,
+    };
+    let outcome = super::workspace::view::run(&instance, config.capture_timeout, &mut err);
+    let code = report_attach_outcome(outcome, instance.instance_id(), &mut err);
+    let _ = err.flush();
+    code
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3780,7 +3821,7 @@ fn run_new<W: Write, E: Write>(
             let _ = writeln!(err, "gevh: no running gevh instances");
             return EXIT_NO_INSTANCES;
         }
-        match auto_start_headless(config, err) {
+        match auto_start_headless(config, "terminal new", err) {
             Ok((instance, spawned)) => {
                 if spawned {
                     let log_path = configured_runtime_root(config).join(HEADLESS_LOG_FILE);

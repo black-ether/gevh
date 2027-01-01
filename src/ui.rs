@@ -68,7 +68,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             draw_export_prompt(frame, prompt, &palette);
         }
         if app.confirm_quit {
-            draw_quit_confirmation(frame, app);
+            draw_quit_confirmation(frame, app, &mut hits);
         }
         if app.pending_discard.is_some() {
             draw_discard_confirmation(frame, app);
@@ -616,7 +616,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         hits.file_links.clear();
     }
     if app.confirm_quit {
-        draw_quit_confirmation(frame, app);
+        draw_quit_confirmation(frame, app, &mut hits);
     }
     if app.pending_discard.is_some() {
         draw_discard_confirmation(frame, app);
@@ -1013,7 +1013,7 @@ Enter/Esc to close"
     );
 }
 
-fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
+fn draw_quit_confirmation(frame: &mut Frame, app: &mut App, hits: &mut HitRects) {
     let detached = app.detached_running_count();
     let notes = app.unsaved_notepad_count();
     let mut parts = Vec::new();
@@ -1029,13 +1029,84 @@ fn draw_quit_confirmation(frame: &mut Frame, app: &mut App) {
             if notes == 1 { "" } else { "s" }
         ));
     }
-    let message = if parts.is_empty() {
-        "Quit? Enter/Y yes · N/Esc cancel".to_owned()
+    let screen = frame.area();
+    let width = screen.width.min(80);
+    let height = screen.height.min(7);
+    let area = Rect::new(
+        screen.x + (screen.width - width) / 2,
+        screen.y + (screen.height - height) / 2,
+        width,
+        height,
+    );
+    let palette = app.theme.palette();
+    let style = Style::new().fg(Color::White).bg(palette.surface);
+    frame.render_widget(Clear, area);
+    let buttons = [
+        (crate::app::QuitChoice::Detach, " Detach "),
+        (crate::app::QuitChoice::Close, " Close "),
+        (crate::app::QuitChoice::Cancel, " Cancel "),
+    ];
+    if width >= 40 && height >= 7 {
+        frame.render_widget(Block::bordered().title(" Quit? ").style(style), area);
+        let inner_width = width.saturating_sub(2);
+        let summary = if parts.is_empty() {
+            "Choose how to leave this workspace".to_owned()
+        } else {
+            parts.join(" · ")
+        };
+        frame.render_widget(
+            Paragraph::new(summary)
+                .style(style)
+                .wrap(Wrap { trim: true }),
+            Rect::new(area.x + 1, area.y + 1, inner_width, 1),
+        );
+        frame.render_widget(
+            Paragraph::new("Detach leaves server and panes running · Close stops them")
+                .style(style.fg(palette.muted))
+                .wrap(Wrap { trim: true }),
+            Rect::new(area.x + 1, area.y + 2, inner_width, 1),
+        );
+        let gap = 2u16;
+        let total = buttons
+            .iter()
+            .map(|(_, label)| UnicodeWidthStr::width(*label) as u16)
+            .sum::<u16>()
+            + gap * (buttons.len() as u16 - 1);
+        let mut x = area.x + width.saturating_sub(total) / 2;
+        let y = area.y + 4;
+        for (choice, label) in buttons {
+            let button_width = UnicodeWidthStr::width(label) as u16;
+            let rect = Rect::new(x, y, button_width, 1);
+            let button_style = if choice == app.quit_focus {
+                Style::new()
+                    .fg(Color::Black)
+                    .bg(palette.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                style
+            };
+            frame.render_widget(Paragraph::new(label).style(button_style), rect);
+            hits.quit_buttons.push((choice, rect));
+            x = x.saturating_add(button_width).saturating_add(gap);
+        }
+        frame.render_widget(
+            Paragraph::new("Left/Right select · Enter confirm · Esc cancel")
+                .style(style.fg(palette.muted)),
+            Rect::new(area.x + 1, area.y + 5, inner_width, 1),
+        );
     } else {
-        format!("Quit? {} · Enter/Y yes · N/Esc cancel", parts.join(" · "))
-    };
-    let max_width = if parts.is_empty() { 40 } else { 80 };
-    draw_confirmation(frame, app, &message, max_width);
+        let summary = if parts.is_empty() {
+            "Quit?".to_owned()
+        } else {
+            format!("Quit? {}", parts.join(" · "))
+        };
+        frame.render_widget(
+            Paragraph::new(format!("{summary}\n[Detach] [Close] [Cancel]"))
+                .style(style)
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+    }
 }
 
 fn draw_discard_confirmation(frame: &mut Frame, app: &mut App) {

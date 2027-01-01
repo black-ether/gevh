@@ -374,6 +374,9 @@ impl App {
         if self.handle_note_conflict_mouse(m) {
             return;
         }
+        if self.handle_quit_mouse(m) {
+            return;
+        }
         if self.handle_terminal_replace_mouse(m) {
             return;
         }
@@ -429,30 +432,27 @@ impl App {
                         .notepad_paste_selectors
                         .iter()
                         .any(|(pane, rect)| *pane == menu.pane && rect.contains(point))
-                    {
-                        self.notepad_paste_menu = None;
-                    } else if self
-                        .hits
-                        .notepad_paste_menu
-                        .is_none_or(|(rect, _)| !rect.contains(point))
+                        || self
+                            .hits
+                            .notepad_paste_menu
+                            .is_none_or(|(rect, _)| !rect.contains(point))
                     {
                         self.notepad_paste_menu = None;
                     }
                 }
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                     if self
                         .hits
                         .notepad_paste_menu
-                        .is_some_and(|(rect, _)| rect.contains(point))
-                    {
-                        let count = self.notepad_paste_destinations().len();
-                        if let Some(menu) = self.notepad_paste_menu.as_mut() {
-                            menu.selected = if m.kind == MouseEventKind::ScrollUp {
-                                menu.selected.saturating_sub(1)
-                            } else {
-                                (menu.selected + 1).min(count.saturating_sub(1))
-                            };
-                        }
+                        .is_some_and(|(rect, _)| rect.contains(point)) =>
+                {
+                    let count = self.notepad_paste_destinations().len();
+                    if let Some(menu) = self.notepad_paste_menu.as_mut() {
+                        menu.selected = if m.kind == MouseEventKind::ScrollUp {
+                            menu.selected.saturating_sub(1)
+                        } else {
+                            (menu.selected + 1).min(count.saturating_sub(1))
+                        };
                     }
                 }
                 _ => {}

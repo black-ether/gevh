@@ -113,6 +113,7 @@ pub(crate) struct AttachScreen {
 pub(crate) enum AttachEnd {
     Exited { code: u32, signal: Option<String> },
     Stopping,
+    Detached,
     Error(ClientError),
 }
 

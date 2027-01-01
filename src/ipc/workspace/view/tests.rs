@@ -329,6 +329,82 @@ fn workspace_client_forwards_input_and_preserves_terminal_on_reattach() {
         ipc.render_workspace(&mut app, false);
         app.confirm_quit
     });
+    assert_eq!(app.quit_focus, crate::app::QuitChoice::Detach);
+    // Cancel closes the popup without changing the workspace.
+    viewer
+        .send(key(KeyCode::Esc, KeyModifiers::NONE))
+        .unwrap();
+    until(|| {
+        ipc.render_workspace(&mut app, false);
+        !app.confirm_quit
+    });
+    assert!(!app.quit);
+    assert!(app.ws.shells.contains_key(&terminal.id));
+    assert!(!app.ws.shells.get_mut(&terminal.id).unwrap().exited());
+
+    // Detach is the default focus: Enter releases this viewer while the
+    // server, terminal process and emulator screen keep running.
+    viewer
+        .send(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .unwrap();
+    until(|| {
+        ipc.render_workspace(&mut app, false);
+        app.confirm_quit
+    });
+    viewer
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    until(|| {
+        ipc.render_workspace(&mut app, false);
+        ipc.active_subscriber_count() == 0
+    });
+    viewer.mailbox.wait_for_end(TIMEOUT);
+    let end = viewer.mailbox.take_update().end;
+    assert!(matches!(end, Some(AttachEnd::Detached)), "{end:?}");
+    assert_eq!(
+        report_attach_outcome(Ok(end), instance.instance_id(), &mut Vec::new()),
+        EXIT_OK
+    );
+    assert!(!app.quit);
+    assert!(app.ws.shells.contains_key(&terminal.id));
+    assert!(!app.ws.shells.get_mut(&terminal.id).unwrap().exited());
+    assert!(app
+        .capture_terminal(terminal.id)
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| row.text.contains("KEY_PASTE")));
+
+    let viewer = Connection::connect(&instance, SIZE, TIMEOUT).unwrap();
+    let reopened = current_grid(&viewer, || {
+        ipc.render_workspace(&mut app, false);
+    });
+    assert!(reopened.frame_id() > fresh.frame_id());
+    assert!(!app.quit);
+    assert!(app
+        .capture_terminal(terminal.id)
+        .unwrap()
+        .rows
+        .iter()
+        .any(|row| row.text.contains("KEY_PASTE")));
+
+    // Close is reachable from the default Detach focus and stops everything.
+    app.set_kind(PaneKind::Wall);
+    ipc.render_workspace(&mut app, true);
+    viewer
+        .send(key(KeyCode::Char('c'), KeyModifiers::CONTROL))
+        .unwrap();
+    until(|| {
+        ipc.render_workspace(&mut app, false);
+        app.confirm_quit
+    });
+    viewer
+        .send(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    until(|| {
+        ipc.render_workspace(&mut app, false);
+        app.quit_focus == crate::app::QuitChoice::Close
+    });
     viewer
         .send(key(KeyCode::Enter, KeyModifiers::NONE))
         .unwrap();
@@ -336,6 +412,7 @@ fn workspace_client_forwards_input_and_preserves_terminal_on_reattach() {
         ipc.render_workspace(&mut app, false);
         app.quit
     });
+    assert!(app.ws.shells.is_empty());
     ipc.shutdown_with_app(&mut app);
     viewer.mailbox.wait_for_end(TIMEOUT);
     let end = viewer.mailbox.take_update().end;

@@ -3548,6 +3548,29 @@ fn cli_new_cold_start_auto_starts_headless_server_and_keeps_receipt_clean() {
 }
 
 #[test]
+fn default_workspace_server_auto_starts_hidden_once_and_reuses_existing_instance() {
+    let (_base, root) = runtime_root("ipc-default-autostart");
+    let hub = FakeAutoStartHub::new(Duration::ZERO);
+    let config = auto_start_config(&root, hub.spawn_hook(), Duration::from_secs(3));
+    let mut err = Vec::new();
+    let first = super::cli::ensure_default_workspace_server(&config, &mut err).unwrap();
+    let err = String::from_utf8(err).unwrap();
+    assert!(first.is_headless());
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 1);
+    assert!(err.contains("auto-started headless server"), "{err}");
+    assert!(err.contains(first.instance_id().as_str()), "{err}");
+    assert!(root.join("headless-server.log").exists());
+
+    let mut err = Vec::new();
+    let second = super::cli::ensure_default_workspace_server(&config, &mut err).unwrap();
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!(second.instance_id(), first.instance_id());
+    assert_eq!(hub.spawns.load(Ordering::SeqCst), 1);
+    assert!(!err.contains("auto-started"), "{err}");
+    hub.shutdown();
+}
+
+#[test]
 fn cli_new_cold_start_json_receipt_keeps_auto_start_note_on_stderr_only() {
     let (_base, root) = runtime_root("ipc-autostart-cold-json");
     let hub = FakeAutoStartHub::new(Duration::ZERO);

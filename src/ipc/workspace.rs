@@ -143,6 +143,7 @@ pub(super) struct Render {
 pub(super) enum Output {
     Render(Render),
     Stopping,
+    Detached,
     Error(WireError),
     Closed,
 }
@@ -289,6 +290,17 @@ impl Viewer {
         }
     }
 
+    pub fn detach_from_server(&self) {
+        let mut mailbox = self.mailbox.lock().unwrap();
+        if mailbox.end.is_none() {
+            mailbox.inputs.clear();
+            mailbox.paste_bytes = 0;
+            mailbox.end = Some(Output::Detached);
+            self.ready.notify_one();
+            self.input_space.notify_one();
+        }
+    }
+
     pub fn reader_closed(&self) {
         let mailbox = self.mailbox.lock().unwrap();
         // Once shutdown or a structured error is queued, the writer owns
@@ -410,6 +422,10 @@ impl Renderer {
         dirty: bool,
         stopping: bool,
     ) -> Result<bool, WireError> {
+        if app.take_detach_request() {
+            viewer.detach_from_server();
+            return Ok(false);
+        }
         let (initial, resync) = {
             let mut mailbox = viewer.mailbox.lock().unwrap();
             if mailbox.end.is_some() {
@@ -462,6 +478,10 @@ impl Renderer {
             }
             Input::Key { event } if event.kind != KeyEventKind::Release => {
                 app.handle_key(event, height);
+                if app.take_detach_request() {
+                    viewer.detach_from_server();
+                    return Ok(());
+                }
             }
             Input::Mouse {
                 event,
@@ -479,6 +499,10 @@ impl Renderer {
                 return Ok(());
             }
             _ => return Ok(()),
+        }
+        if app.take_detach_request() {
+            viewer.detach_from_server();
+            return Ok(());
         }
         if !app.quit {
             self.draw(app, viewer, None, false, false, false)?;

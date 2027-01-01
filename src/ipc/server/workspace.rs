@@ -214,6 +214,11 @@ impl Writer<'_> {
                     self.write(&frames::stopping(seq)?);
                     return Ok(());
                 }
+                Output::Detached => {
+                    let seq = advance_id(&mut self.seq)?;
+                    self.write(&frames::detached(seq)?);
+                    return Ok(());
+                }
                 Output::Error(error) => return Err(error),
                 Output::Closed => return Ok(()),
             }
