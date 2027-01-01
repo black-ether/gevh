@@ -814,11 +814,58 @@ fn prepare_headless_app() -> (App, Option<gevh::ApplicationDataPaths>) {
     (app, paths)
 }
 
+const PREFERENCE_PERSIST_DEBOUNCE: Duration = Duration::from_millis(400);
+
+struct PreferenceWrite {
+    path: PathBuf,
+    content: String,
+}
+
+struct PreferenceWriter {
+    sender: Option<std::sync::mpsc::Sender<PreferenceWrite>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PreferenceWriter {
+    fn start() -> io::Result<Self> {
+        let (sender, receiver) = std::sync::mpsc::channel::<PreferenceWrite>();
+        let handle = std::thread::Builder::new()
+            .name("gevh-preferences".into())
+            .spawn(move || {
+                let mut last_error = None;
+                while let Ok(write) = receiver.recv() {
+                    save_preferences_reported(&write.path, &write.content, &mut last_error);
+                }
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, writes: Vec<PreferenceWrite>) {
+        let Some(sender) = self.sender.as_ref() else {
+            return;
+        };
+        for write in writes {
+            let _ = sender.send(write);
+        }
+    }
+
+    fn finish(mut self) {
+        drop(self.sender.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Default)]
 struct PreferenceSnapshot {
     appearance: Option<String>,
     shortcuts: Option<String>,
     layout: Option<String>,
+    writer: Option<PreferenceWriter>,
 }
 
 impl PreferenceSnapshot {
@@ -830,9 +877,53 @@ impl PreferenceSnapshot {
             appearance: Some(app.appearance_preferences()),
             shortcuts: Some(app.shortcuts.preferences()),
             layout: Some(app.layout_preferences()),
+            writer: None,
         }
     }
 
+    /// Capture changed preference text against the last captured baseline.
+    /// Called on the app thread only when debounce expires or on shutdown; the
+    /// actual file I/O is handed to the worker thread.
+    fn changed_writes(
+        &mut self,
+        app: &App,
+        paths: Option<&gevh::ApplicationDataPaths>,
+        quitting_layout: Option<&str>,
+    ) -> Vec<PreferenceWrite> {
+        let Some(paths) = paths else {
+            return Vec::new();
+        };
+        let mut writes = Vec::new();
+        let appearance = app.appearance_preferences();
+        if self.appearance.as_deref() != Some(appearance.as_str()) {
+            writes.push(PreferenceWrite {
+                path: paths.appearance.clone(),
+                content: appearance.clone(),
+            });
+            self.appearance = Some(appearance);
+        }
+        let shortcuts = app.shortcuts.preferences();
+        if self.shortcuts.as_deref() != Some(shortcuts.as_str()) {
+            writes.push(PreferenceWrite {
+                path: paths.shortcuts.clone(),
+                content: shortcuts.clone(),
+            });
+            self.shortcuts = Some(shortcuts);
+        }
+        let layout = quitting_layout
+            .map(str::to_owned)
+            .unwrap_or_else(|| app.layout_preferences());
+        if self.layout.as_deref() != Some(layout.as_str()) {
+            writes.push(PreferenceWrite {
+                path: paths.layout.clone(),
+                content: layout.clone(),
+            });
+            self.layout = Some(layout);
+        }
+        writes
+    }
+
+    #[cfg(test)]
     fn persist(
         &mut self,
         app: &App,
@@ -840,24 +931,80 @@ impl PreferenceSnapshot {
         quitting_layout: Option<&str>,
         last_error: &mut Option<String>,
     ) {
-        let Some(paths) = paths else { return };
-        let appearance = app.appearance_preferences();
-        if self.appearance.as_deref() != Some(appearance.as_str()) {
-            save_preferences_reported(&paths.appearance, &appearance, last_error);
-            self.appearance = Some(appearance);
+        let writes = self.changed_writes(app, paths, quitting_layout);
+        for write in writes {
+            save_preferences_reported(&write.path, &write.content, last_error);
         }
-        let shortcuts = app.shortcuts.preferences();
-        if self.shortcuts.as_deref() != Some(shortcuts.as_str()) {
-            save_preferences_reported(&paths.shortcuts, &shortcuts, last_error);
-            self.shortcuts = Some(shortcuts);
+    }
+
+    fn persist_async(
+        &mut self,
+        app: &App,
+        paths: Option<&gevh::ApplicationDataPaths>,
+        quitting_layout: Option<&str>,
+    ) {
+        let writes = self.changed_writes(app, paths, quitting_layout);
+        if writes.is_empty() {
+            return;
         }
-        let layout = quitting_layout
-            .map(str::to_owned)
-            .unwrap_or_else(|| app.layout_preferences());
-        if self.layout.as_deref() != Some(layout.as_str()) {
-            save_preferences_reported(&paths.layout, &layout, last_error);
-            self.layout = Some(layout);
+        if self.writer.is_none() {
+            match PreferenceWriter::start() {
+                Ok(writer) => self.writer = Some(writer),
+                Err(error) => {
+                    eprintln!("gevh: cannot start preference writer: {error}");
+                    let mut last_error = None;
+                    for write in writes {
+                        save_preferences_reported(&write.path, &write.content, &mut last_error);
+                    }
+                    return;
+                }
+            }
         }
+        if let Some(writer) = &self.writer {
+            writer.send(writes);
+        }
+    }
+
+    /// Drain background writes and save any final changes synchronously so the
+    /// headless process cannot exit between a debounce and its disk write.
+    fn flush(
+        &mut self,
+        app: &App,
+        paths: Option<&gevh::ApplicationDataPaths>,
+        quitting_layout: Option<&str>,
+        last_error: &mut Option<String>,
+    ) {
+        let writes = self.changed_writes(app, paths, quitting_layout);
+        if let Some(writer) = self.writer.take() {
+            writer.finish();
+        }
+        for write in writes {
+            save_preferences_reported(&write.path, &write.content, last_error);
+        }
+    }
+}
+
+#[derive(Default)]
+struct PersistDebounce {
+    deadline: Option<Instant>,
+}
+
+impl PersistDebounce {
+    fn mark_dirty(&mut self, now: Instant) {
+        self.deadline = Some(now + PREFERENCE_PERSIST_DEBOUNCE);
+    }
+
+    fn wait(&self, now: Instant) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    fn ready(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
     }
 }
 
@@ -873,6 +1020,7 @@ fn run_headless<E: Fn() -> bool>(
     let refresh_interval = Duration::from_millis(250);
     let mut next_refresh = Instant::now();
     let mut dirty = false;
+    let mut preferences = PersistDebounce::default();
     while !app.quit && !stop() {
         let now = Instant::now();
         if now >= next_refresh {
@@ -884,47 +1032,52 @@ fn run_headless<E: Fn() -> bool>(
                 }
             }
         }
-        let layout_before = app.layout_preferences();
         let report = app_ipc.dispatch_pending(app);
+        let mut preferences_changed = report.handled > 0;
         if app.quit || stop() {
-            snapshots.persist(
-                app,
-                paths,
-                app.quit.then_some(layout_before.as_str()),
-                last_save_error,
-            );
             break;
         }
-        dirty |= app.tick() || report.handled > 0;
-        let workspace_more_pending = app_ipc.render_workspace(app, dirty);
+        let ticked = app.tick();
+        preferences_changed |= ticked;
+        dirty |= ticked || report.handled > 0;
+        let workspace = app_ipc.render_workspace(app, dirty);
         dirty = false;
+        preferences_changed |= workspace.handled_input;
         app_ipc.publish_terminal_frames(app);
-        snapshots.persist(
-            app,
-            paths,
-            app.quit.then_some(layout_before.as_str()),
-            last_save_error,
-        );
+        let now = Instant::now();
+        if preferences_changed {
+            preferences.mark_dirty(now);
+        }
+        if preferences.ready(now) {
+            preferences.clear();
+            snapshots.persist_async(app, paths, None);
+        }
         if app.quit || stop() {
             break;
         }
-        let poll_for = if report.saturated || workspace_more_pending {
+        let poll_for = if report.saturated || workspace.more_pending {
             Duration::ZERO
         } else {
             let ipc_poll = app_ipc.poll_interval();
-            let wake = app
+            let mut wake = app
                 .next_wakeup()
                 .map_or(ipc_poll, |wakeup| wakeup.min(ipc_poll));
+            if let Some(wait) = preferences.wait(now) {
+                wake = wake.min(wait);
+            }
             wake.min(next_refresh.saturating_duration_since(Instant::now()))
         };
         if !poll_for.is_zero() {
-            std::thread::sleep(poll_for);
+            app_ipc.wait_for_runtime_activity(poll_for);
         }
     }
+    let shutdown_layout = app_ipc.take_shutdown_layout();
+    snapshots.flush(app, paths, shutdown_layout.as_deref(), last_save_error);
 }
 
 fn run_headless_process() -> Result<(), Box<dyn std::error::Error>> {
     let (mut app, paths) = prepare_headless_app();
+    app.enable_changes_watch();
     let mut snapshots = PreferenceSnapshot::capture(&app, paths.as_ref());
     let mut last_save_error = None;
     let mut app_ipc = AppIpc::start_headless()?;
@@ -1504,6 +1657,97 @@ fn headless_changes_persist_to_the_same_preference_stores() -> io::Result<()> {
     );
     assert_eq!(loaded.shortcuts.preferences(), app.shortcuts.preferences());
     assert_eq!(loaded.layout_preferences(), app.layout_preferences());
+    drop(base);
+    Ok(())
+}
+
+#[test]
+fn preference_debounce_resets_until_quiet_and_fires_once() {
+    let base = Instant::now();
+    let mut debounce = PersistDebounce::default();
+    assert!(!debounce.ready(base));
+    assert_eq!(debounce.wait(base), None);
+
+    debounce.mark_dirty(base);
+    assert_eq!(debounce.wait(base), Some(PREFERENCE_PERSIST_DEBOUNCE));
+    assert!(!debounce.ready(base + PREFERENCE_PERSIST_DEBOUNCE - Duration::from_millis(1)));
+
+    let later = base + Duration::from_millis(100);
+    debounce.mark_dirty(later);
+    assert!(!debounce.ready(base + PREFERENCE_PERSIST_DEBOUNCE));
+    assert!(debounce.ready(later + PREFERENCE_PERSIST_DEBOUNCE));
+
+    debounce.clear();
+    assert!(!debounce.ready(later + PREFERENCE_PERSIST_DEBOUNCE));
+}
+
+#[test]
+fn headless_async_flush_persists_latest_state_and_quit_layout() -> io::Result<()> {
+    let base = gevh::temp::TestDir::new("headless-async-persist");
+    let root = base.path().join("home").join(".gev").join("gevh");
+    let paths = gevh::ApplicationDataPaths {
+        root: root.clone(),
+        appearance: root.join("appearance.conf"),
+        shortcuts: root.join("shortcuts.conf"),
+        layout: root.join("layout.conf"),
+        notes: root.join("notes"),
+        terminal_recordings: root.join("terminal-recordings"),
+    };
+    let mut app = headless_app_with_data_paths(Some(&paths));
+    let mut snapshots = PreferenceSnapshot::capture(&app, Some(&paths));
+    let mut last_error = None;
+
+    snapshots.persist_async(&app, Some(&paths), None);
+    assert!(
+        !paths.appearance.exists() && !paths.layout.exists(),
+        "an unchanged baseline must not write preference files"
+    );
+
+    app.restore_appearance("top=false\nhints=false\ntheme=Ocean\n");
+    app.split_focused_layout(gevh::Dir::Horizontal, 0.4);
+    snapshots.persist_async(&app, Some(&paths), None);
+    let expected_appearance = app.appearance_preferences();
+    let expected_layout = app.layout_preferences();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if std::fs::read_to_string(&paths.appearance).ok().as_deref()
+            == Some(expected_appearance.as_str())
+            && std::fs::read_to_string(&paths.layout).ok().as_deref()
+                == Some(expected_layout.as_str())
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background preference write stalled"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // A later change followed by quit cleanup must still preserve the
+    // pre-quit layout and the final appearance state.
+    let preserved_layout = app.layout_preferences();
+    app.split_focused_layout(gevh::Dir::Vertical, 0.5);
+    app.restore_appearance("top=true\nhints=true\ntheme=Ocean\n");
+    snapshots.flush(
+        &app,
+        Some(&paths),
+        Some(preserved_layout.as_str()),
+        &mut last_error,
+    );
+    assert!(last_error.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&paths.appearance)?,
+        app.appearance_preferences()
+    );
+    assert_eq!(std::fs::read_to_string(&paths.layout)?, preserved_layout);
+
+    let loaded = headless_app_with_data_paths(Some(&paths));
+    assert_eq!(
+        loaded.appearance_preferences(),
+        app.appearance_preferences()
+    );
+    assert_eq!(loaded.layout_preferences(), preserved_layout);
     drop(base);
     Ok(())
 }

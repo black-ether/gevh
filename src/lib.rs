@@ -1,5 +1,6 @@
 //! Shared application state and rendering for the interactive demo and headless benchmark.
 
+mod activity;
 mod answer;
 mod app;
 mod app_data;

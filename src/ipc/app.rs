@@ -44,6 +44,14 @@ pub struct DispatchReport {
     pub saturated: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceRenderReport {
+    /// The viewer still has queued input for a later iteration.
+    pub more_pending: bool,
+    /// At least one viewer input was consumed on this iteration.
+    pub handled_input: bool,
+}
+
 struct AppPendingInput {
     pending: PendingOperation,
     input: PendingTerminalInput,
@@ -57,6 +65,7 @@ pub struct AppIpc {
     pending_inputs: Vec<AppPendingInput>,
     frames: Option<FrameSubscriptions>,
     workspace: workspace::Renderer,
+    shutdown_layout: Option<String>,
 }
 
 impl AppIpc {
@@ -86,6 +95,7 @@ impl AppIpc {
             pending_inputs: Vec::new(),
             frames: None,
             workspace: workspace::Renderer::default(),
+            shutdown_layout: None,
         })
     }
 
@@ -244,17 +254,34 @@ impl AppIpc {
     }
 
     /// Render work triggered by headless dispatch, tick, or viewer controls.
-    pub fn render_workspace(&mut self, app: &mut App, dirty: bool) -> bool {
+    pub fn render_workspace(&mut self, app: &mut App, dirty: bool) -> WorkspaceRenderReport {
         if let Some(viewer) = self
             .server
             .as_ref()
             .and_then(|server| server.workspace_viewer(false))
         {
-            self.workspace.render(app, &viewer, dirty, false)
+            let activity = self.workspace.render(app, &viewer, dirty, false);
+            WorkspaceRenderReport {
+                more_pending: activity.more_pending,
+                handled_input: activity.handled_input,
+            }
         } else {
             self.workspace.release_mouse(app);
-            false
+            WorkspaceRenderReport::default()
         }
+    }
+
+    /// Wait up to `timeout` for worker-thread activity (viewer input or
+    /// terminal output), so the server loop does not wait for its next poll
+    /// tick after a key, drag or shell echo.
+    pub fn wait_for_runtime_activity(&self, timeout: Duration) {
+        crate::activity::wait_timeout(timeout);
+    }
+
+    /// Layout serialized immediately before an IPC stop tore down terminals.
+    /// Headless persistence uses it so shutdown cleanup cannot erase the tabs.
+    pub fn take_shutdown_layout(&mut self) -> Option<String> {
+        self.shutdown_layout.take()
     }
 
     fn poll_pending_inputs(&mut self) -> usize {
@@ -428,6 +455,9 @@ impl AppIpc {
                     // can write and close its response while cleanup runs.
                     let _ = pending.respond(Ok(OperationResult::Stop));
                     app.quit = true;
+                    if self.shutdown_layout.is_none() {
+                        self.shutdown_layout = Some(app.layout_preferences());
+                    }
                     self.shutdown_stopped(app);
                     attempted = MAX_DISPATCH_PER_ITERATION;
                     break;

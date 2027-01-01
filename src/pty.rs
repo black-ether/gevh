@@ -1081,12 +1081,15 @@ impl PtyTab {
                                     );
                                 }
                             }
-                            if matches!(tx.try_send(()), Err(TrySendError::Disconnected(()))) {
-                                break;
+                            match tx.try_send(()) {
+                                Ok(()) => crate::activity::notify(),
+                                Err(TrySendError::Disconnected(())) => break,
+                                Err(TrySendError::Full(())) => {}
                             }
                         }
                     }
                 }
+                crate::activity::notify();
                 let _ = reader_done_tx.send(());
             })
             .map_err(|error| io::Error::other(format!("cannot start terminal reader: {error}")))?;

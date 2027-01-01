@@ -148,6 +148,12 @@ pub(super) enum Output {
     Closed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RenderActivity {
+    pub more_pending: bool,
+    pub handled_input: bool,
+}
+
 #[derive(Default)]
 struct Mailbox {
     initialized: bool,
@@ -201,6 +207,7 @@ impl Viewer {
                 .filter(|tail| input.supersedes(tail))
             {
                 *tail = input;
+                crate::activity::notify();
                 return Ok(true);
             }
             if mailbox.inputs.len() < MAX_PENDING_INPUTS
@@ -208,6 +215,7 @@ impl Viewer {
             {
                 mailbox.paste_bytes += bytes;
                 mailbox.inputs.push_back(input);
+                crate::activity::notify();
                 return Ok(true);
             }
             let wait = deadline.saturating_duration_since(Instant::now());
@@ -244,6 +252,7 @@ impl Viewer {
         } else {
             // A single control notice can follow a full input queue.
             mailbox.inputs.push_back(Input::Detach);
+            crate::activity::notify();
             true
         }
     }
@@ -265,6 +274,7 @@ impl Viewer {
         for render in &mut mailbox.renders {
             render.keyframe = true;
         }
+        crate::activity::notify();
     }
 
     pub fn fail(&self, error: WireError) {
@@ -273,6 +283,7 @@ impl Viewer {
             mailbox.end = Some(Output::Error(error));
             self.ready.notify_one();
             self.input_space.notify_one();
+            crate::activity::notify();
         }
     }
 
@@ -287,6 +298,7 @@ impl Viewer {
             // release the connection. No detach frame is sent.
             mailbox.end = Some(Output::Closed);
             self.ready.notify_one();
+            crate::activity::notify();
         }
     }
 
@@ -298,6 +310,7 @@ impl Viewer {
             mailbox.end = Some(Output::Detached);
             self.ready.notify_one();
             self.input_space.notify_one();
+            crate::activity::notify();
         }
     }
 
@@ -318,6 +331,7 @@ impl Viewer {
         drop(mailbox);
         self.ready.notify_one();
         self.input_space.notify_one();
+        crate::activity::notify();
         drop(renders);
         drop(inputs);
     }
@@ -363,6 +377,7 @@ impl Viewer {
             )));
             self.ready.notify_one();
             self.input_space.notify_one();
+            crate::activity::notify();
             return;
         }
         // A frame with effects is a barrier. Only a pending, effect-free tail
@@ -405,12 +420,18 @@ impl Renderer {
         }
     }
 
-    pub fn render(&mut self, app: &mut App, viewer: &Viewer, dirty: bool, stopping: bool) -> bool {
+    pub fn render(
+        &mut self,
+        app: &mut App,
+        viewer: &Viewer,
+        dirty: bool,
+        stopping: bool,
+    ) -> RenderActivity {
         match self.update(app, viewer, dirty, stopping) {
-            Ok(more) => more,
+            Ok(activity) => activity,
             Err(error) => {
                 viewer.fail(error);
-                false
+                RenderActivity::default()
             }
         }
     }
@@ -421,15 +442,18 @@ impl Renderer {
         viewer: &Viewer,
         dirty: bool,
         stopping: bool,
-    ) -> Result<bool, WireError> {
+    ) -> Result<RenderActivity, WireError> {
         if app.take_detach_request() {
             viewer.detach_from_server();
-            return Ok(false);
+            return Ok(RenderActivity {
+                handled_input: true,
+                ..RenderActivity::default()
+            });
         }
         let (initial, resync) = {
             let mut mailbox = viewer.mailbox.lock().unwrap();
             if mailbox.end.is_some() {
-                return Ok(false);
+                return Ok(RenderActivity::default());
             }
             (!mailbox.initialized, std::mem::take(&mut mailbox.resync))
         };
@@ -447,18 +471,29 @@ impl Renderer {
             )?;
         }
         if initial || stopping {
-            return Ok(false);
+            return Ok(RenderActivity::default());
         }
+        let mut handled_input = false;
         for _ in 0..MAX_INPUTS_PER_POLL {
             let Some(input) = viewer.pop_input() else {
-                return Ok(false);
+                return Ok(RenderActivity {
+                    more_pending: false,
+                    handled_input,
+                });
             };
+            handled_input = true;
             self.dispatch(app, viewer, input)?;
             if app.quit {
-                return Ok(false);
+                return Ok(RenderActivity {
+                    more_pending: false,
+                    handled_input: true,
+                });
             }
         }
-        Ok(true)
+        Ok(RenderActivity {
+            more_pending: true,
+            handled_input,
+        })
     }
 
     fn dispatch(&mut self, app: &mut App, viewer: &Viewer, input: Input) -> Result<(), WireError> {

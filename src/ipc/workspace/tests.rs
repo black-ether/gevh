@@ -348,13 +348,21 @@ fn workspace_dispatch_yields_with_a_full_queue_and_consumes_detach_in_order() {
     assert!(viewer.detach());
     renderer.render(&mut app, &viewer, false, false);
     for count in (MAX_INPUTS_PER_POLL..=MAX_PENDING_INPUTS).step_by(MAX_INPUTS_PER_POLL) {
-        assert!(renderer.render(&mut app, &viewer, false, false));
+        assert!(
+            renderer
+                .render(&mut app, &viewer, false, false)
+                .more_pending
+        );
         assert_eq!(
             viewer.mailbox.lock().unwrap().inputs.len(),
             MAX_PENDING_INPUTS + 1 - count
         );
     }
-    assert!(!renderer.render(&mut app, &viewer, false, false));
+    assert!(
+        !renderer
+            .render(&mut app, &viewer, false, false)
+            .more_pending
+    );
     assert!(matches!(viewer.next_output(), Output::Render(_)));
     assert!(matches!(viewer.next_output(), Output::Closed));
     assert!(!app.quit);
