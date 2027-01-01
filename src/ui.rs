@@ -7807,8 +7807,10 @@ fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
         .iter()
         .filter(|row| matches!(row.kind, RowKind::Removed | RowKind::Changed))
         .count();
+    // Comparison info first, repo path last: a long path (macOS temp dirs,
+    // Windows runner homes) truncates instead of pushing HEAD off-screen.
     let header = format!(
-        " {}  ·  HEAD → working tree  ·  +{added} −{removed}",
+        " HEAD → working tree  ·  +{added} −{removed}  ·  {}",
         app.changes.snapshot.root.display()
     );
     // Header buttons at the right end: [✎ edit] [side-by-side] [single]

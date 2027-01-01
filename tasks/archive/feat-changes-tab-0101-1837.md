@@ -48,6 +48,12 @@ Decisions made without guidance: Changes rank between System and Notepad; Editor
 - Live tmux verification on the demo repo (150×42, isolated HOME): Alt+G opened Changes with 5 modified files, green untracked tile, orange modified tiles, badge in other panes; `g` tree view with extension filter footer (`.md .rs .txt`, 8 of 11 files); click on `src/app.rs` popped the side-by-side diff; Settings / Editor saved `/bin/true` and auto-switched to Custom; Space opened the selected file (`Opened src/app.rs in /bin/true`); grid `+` stepped to ●●●○ with size/ago info. Screenshots in the prototype folder (`screenshots/port-grid.png`, `port-tree.png`, `port-diff.png`), rendered from tmux ANSI captures with a Font Awesome glyph substitute — not direct OS screenshots.
 - Binary size, same release command/platform: main `a218ecb` 10,567,536 bytes → port 10,929,672 bytes (+362,136, +3.4%). No new dependencies.
 
+## CI fix (2027-01-01 evening)
+
+CI run 53129567345 at `5f4e51f`: Linux passed; Windows x64, macOS x64 and macOS ARM64 (including a rerun) all failed the Test step on the same single test, `app::changes::tests::panel_tiles_and_diff_popup_render_from_a_real_repo`, panicking at `src/app/changes.rs:711` — the `HEAD → working tree` header assertion. Root cause, proven from the logs and reproduced locally: the diff popup header put the repo path first, so on runners with long temp paths (`/private/var/folders/…` on macOS, `C:\Users\runneradmin\…` on Windows) truncation pushed `HEAD → working tree` off-screen. The same mechanism caused the one local full-suite failure noted above (home-disk `TMPDIR` lengthened the path); it was never a timing flake. Fix: header now leads with `HEAD → working tree · +added −removed` and puts the repo path last, so the path truncates instead. Reproduced locally with a long `TMPDIR`: fails at line 711 before the fix, passes after. Changes suite 32 passed, highlight 9 passed after the fix.
+
+Main @ `a218ecb` run 53126224922 failed macOS x64 on a different, pre-existing test (`app::ipc_integration_tests::app_ipc_idle_responsiveness_startup_failure_and_shutdown`); left alone.
+
 ## Left over
 
 - Windows unverified: U+F044 in Jo's font, Alt+G, mouse, `cmd /C start` default opener, custom `.exe` editor.
