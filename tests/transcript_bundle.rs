@@ -452,6 +452,191 @@ fn addresses(rows: &Value) -> Vec<&str> {
         .collect()
 }
 
+fn narration_rows(path: &Path, select: &str) -> Vec<Value> {
+    let slice = bundle::Slice::parse(Some(select), None).unwrap();
+    bundle::read_ndjson(path, &slice)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn ordered_gev_selectors_use_frames_batch_and_turn_end_identity() {
+    let temp = TestDir::new();
+    fs::create_dir(temp.0.join("payloads")).unwrap();
+    let recording = temp.0.join("events.jsonl");
+    let mut rows = vec![json!({"kind":"session_start","session_id":"fixture"})];
+    for (turn, request, body, usage) in [
+        (
+            1,
+            1,
+            json!({
+                "reasoning":"café", "content":"first\n\nsecond",
+                "narration":{"version":1,"segments":[
+                    {"frame":0,"role":"thinking","source":"reasoning","bytes":[0,5]},
+                    {"frame":1,"role":"assistant","source":"content","bytes":[0,7]},
+                    {"frame":1,"role":"thinking","fidelity":"encrypted"},
+                    {"frame":2,"role":"commentary","source":"content","bytes":[7,13]},
+                    {"frame":3,"role":"tool_batch"}
+                ]}
+            }),
+            11,
+        ),
+        (
+            1,
+            2,
+            json!({
+                "content":"Tea.\n\nCoffee.",
+                "narration":{"version":1,"segments":[
+                    {"frame":0,"role":"assistant","source":"content","bytes":[0,5]},
+                    {"frame":1,"role":"assistant","source":"content","bytes":[5,13]}
+                ]}
+            }),
+            22,
+        ),
+        (
+            2,
+            1,
+            json!({
+                "reasoning":"é", "partial":true,
+                "narration":{"version":1,"segments":[
+                    {"frame":0,"role":"thinking","source":"reasoning","bytes":[0,1]}
+                ]}
+            }),
+            33,
+        ),
+    ] {
+        if request == 1 {
+            rows.push(json!({"kind":"turn_start","turn_id":turn}));
+        }
+        let response = format!("payloads/t{turn}-r{request}.json");
+        fs::write(temp.0.join(&response), body.to_string()).unwrap();
+        rows.extend([
+            json!({"kind":"request_start","turn_id":turn,"request_id":request}),
+            json!({
+                "kind":"request_end","turn_id":turn,"request_id":request,
+                "response":response,"finish_reason":"stop","duration_ms":42,
+                "usage":{"prompt_tokens":usage,"completion_tokens":3}
+            }),
+        ]);
+        if (turn, request) == (1, 1) {
+            rows.push(json!({"kind":"native_batch","turn_id":1,"request_id":1,"slot_count":2,"status":"committed"}));
+        } else if (turn, request) == (1, 2) {
+            rows.push(
+                json!({"kind":"turn_end","turn_id":1,"answer_request_id":2,"outcome":"answered"}),
+            );
+        }
+    }
+    fs::write(
+        &recording,
+        rows.iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let rows = narration_rows(&recording, "latest,t1-r1-b1,answer,t1-answer");
+    let blocks: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] == "narration_block")
+        .collect();
+    assert_eq!(blocks.len(), 1);
+    let block = blocks[0];
+    assert_eq!(block["address"], "t1-r1-b1");
+    assert_eq!(block["chronology"], "frames");
+    assert_eq!(block["boundary"]["request_id"], 1);
+    assert_eq!(block["boundary"]["slot_count"], 2);
+    assert_eq!(block["segments"][0]["text"], "café");
+    assert_eq!(block["segments"][1]["frame"], block["segments"][2]["frame"]);
+    assert_eq!(block["segments"][1]["text"], "first\n\n");
+    assert_eq!(block["segments"][2]["fidelity"], "encrypted");
+    assert!(block.get("duration_ms").is_none() && block.get("usage").is_none());
+    let round = rows.iter().find(|row| row["type"] == "round").unwrap();
+    assert_eq!(round["duration_ms"], 42);
+    assert_eq!(round["usage"]["prompt_tokens"], 11);
+    let answers: Vec<_> = rows.iter().filter(|row| row["type"] == "answer").collect();
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0]["round"], "t1-r2");
+    assert_eq!(answers[0]["text"], "Tea.\n\nCoffee.");
+    let slice = bundle::Slice::parse(Some("latest,t1-answer"), None).unwrap();
+    let output = bundle::read_bundle(&recording, &slice)
+        .unwrap()
+        .write_new(&temp.0.join("bundle"))
+        .unwrap();
+    assert!(fs::read_to_string(output.join("transcript.md"))
+        .unwrap()
+        .contains("Tea.\n\nCoffee."));
+    let manifest = json_file(&output.join("manifest.json"));
+    assert_eq!(addresses(&manifest["narration"]), ["t1-r1-b1", "t1-answer"]);
+    let trailing = narration_rows(&recording, "t2-r1-b1,t2-answer");
+    let trailing = trailing
+        .iter()
+        .find(|row| row["type"] == "narration_block")
+        .unwrap();
+    assert_eq!(trailing["complete"], false);
+    assert_eq!(trailing["capture_partial"], true);
+    assert_eq!(trailing["segments"][0]["fidelity"], "invalid_source_range");
+    let slice = bundle::Slice::parse(Some("t1-r1-b2"), None).unwrap();
+    assert!(bundle::read_ndjson(&recording, &slice)
+        .unwrap_err()
+        .to_string()
+        .contains("unknown transcript address"));
+
+    let session = import("gev", &recording).unwrap();
+    let turn = session.access().turn("1").unwrap();
+    assert_eq!(turn.final_answers().count(), 1);
+    let answer = turn.final_answer().unwrap();
+    assert_eq!(
+        answer.content().and_then(Value::as_str),
+        Some("Tea.\n\nCoffee.")
+    );
+    assert_eq!(answer.round().number(), 2);
+
+    let detail = session.access().markdown().transcript();
+    let thinking = detail.find("café").unwrap();
+    let commentary = detail.find("first").unwrap();
+    let encrypted = detail.find("Thinking unavailable (encrypted)").unwrap();
+    assert!(thinking < commentary && commentary < encrypted);
+
+    let mut app = gevh::App::from_session(session);
+    app.set_kind(gevh::PaneKind::Answer);
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|frame| gevh::draw(frame, &mut app)).unwrap();
+    let feedback = terminal.backend().to_string();
+    assert!(feedback.contains("Tea.") && feedback.contains("Coffee."));
+}
+
+#[test]
+fn codex_and_historical_gev_narration_report_available_chronology() {
+    let historical = Path::new("tests/fixtures/gev/native/parallel/events.jsonl");
+    let rows = narration_rows(historical, "t1-r1-b1,answer");
+    assert!(rows.iter().all(|row| row["type"] != "answer"));
+    let block = rows
+        .iter()
+        .find(|row| row["type"] == "narration_block")
+        .unwrap();
+    assert_eq!(block["chronology"], "unverified");
+    assert_eq!(block["boundary"]["slot_count"], 3);
+
+    let codex = Path::new(
+        "tests/fixtures/codex/bundle/rollout-2026-12-30T00-00-00-codex-bundle-fixture.jsonl",
+    );
+    let rows = narration_rows(codex, "t1-r1-b1,latest,t1-answer,t2-answer");
+    let blocks: Vec<_> = rows
+        .iter()
+        .filter(|row| row["type"] == "narration_block")
+        .collect();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["chronology"], "records");
+    assert_eq!(blocks[0]["segments"][0]["role"], "commentary");
+    assert_eq!(blocks[1]["address"], "t2-r1-b1");
+    assert_eq!(blocks[1]["segments"][0]["fidelity"], "encrypted");
+    let answer = rows.iter().find(|row| row["type"] == "answer").unwrap();
+    assert_eq!(answer["text"], "Fixture final answer.");
+}
+
 #[test]
 fn select_turn_round_and_inclusive_range_preserve_bundle_addresses() {
     for (select, expected) in [

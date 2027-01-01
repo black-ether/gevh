@@ -3254,7 +3254,6 @@ fn draw_pane(
         entries.insert(0, Entry::Plus);
     }
     let active_tab = app.effective_tab_id(id);
-    let imported = app.pane_imported(id);
     let mut extra_position = 0usize;
     for entry in entries {
         match entry {
@@ -3307,7 +3306,7 @@ fn draw_pane(
                         None => continue,
                     },
                 };
-                let supported = !imported || !matches!(tab_kind, Kind::Answer | Kind::System);
+                let supported = app.supports_tab_in(id, tab_kind);
                 if label.is_empty() || !supported {
                     continue;
                 }
@@ -4022,8 +4021,31 @@ fn draw_notepad(
 }
 
 fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rect, bg: Color) {
-    app.answer_viewport(pane);
-    let Some(event) = app.answer_event() else {
+    let lines = if app.recorded_answer_view(pane).is_some() {
+        app.recorded_answer(pane)
+            .map(|answer| crate::answer::render(&answer))
+            .unwrap_or_else(|| vec![Line::raw("No recorded answer for this turn.")])
+    } else if let Some(event) = app.answer_event().filter(|event| event.question.is_some()) {
+        let question = event.question.as_ref().unwrap();
+        let source = match question.source {
+            crate::data::QuestionSource::Demo => "Demo question",
+            crate::data::QuestionSource::User => "Your question",
+        };
+        let label_style = Style::new().fg(app.theme.palette().link);
+        let mut lines = vec![
+            Line::styled(source, label_style),
+            Line::raw(trunc(&event.title, body.width as usize)),
+            Line::default(),
+        ];
+        if event.status_at(app.answer_clock()) == Status::Running {
+            lines.push(Line::raw("Waiting for a reply…"));
+        } else {
+            lines.push(Line::styled("Prototype answer", label_style));
+            lines.extend(crate::answer::render(&question.answer));
+        }
+        lines
+    } else {
+        app.answer_viewport(pane);
         f.render_widget(
             Paragraph::new("Waiting for a question.")
                 .style(Style::new().fg(app.theme.palette().muted).bg(bg))
@@ -4032,25 +4054,6 @@ fn draw_answer(f: &mut Frame, app: &mut App, pane: crate::bsp::PaneId, body: Rec
         );
         return;
     };
-    let Some(question) = &event.question else {
-        return;
-    };
-    let source = match question.source {
-        crate::data::QuestionSource::Demo => "Demo question",
-        crate::data::QuestionSource::User => "Your question",
-    };
-    let label_style = Style::new().fg(app.theme.palette().link);
-    let mut lines = vec![
-        Line::styled(source, label_style),
-        Line::raw(trunc(&event.title, body.width as usize)),
-        Line::default(),
-    ];
-    if event.status_at(app.answer_clock()) == Status::Running {
-        lines.push(Line::raw("Waiting for a reply…"));
-    } else {
-        lines.push(Line::styled("Prototype answer", label_style));
-        lines.extend(crate::answer::render(&question.answer));
-    }
     let paragraph = Paragraph::new(lines)
         .style(Style::new().fg(Color::Rgb(224, 229, 242)).bg(bg))
         .wrap(Wrap { trim: false });

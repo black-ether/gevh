@@ -2,6 +2,7 @@
 
 mod capture;
 mod codex;
+mod narration;
 mod ndjson;
 mod saved;
 mod slice;
@@ -116,6 +117,10 @@ struct RoundIndex {
     fidelity_notes: Vec<FidelityNote>,
     #[serde(skip_serializing_if = "Option::is_none")]
     answer_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u128>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Value>,
 }
 
 #[derive(Default)]
@@ -126,9 +131,28 @@ struct Export {
     systems: HashMap<String, String>,
     rounds: Vec<RoundIndex>,
     calls: Vec<CallIndex>,
+    narration: Vec<Value>,
+    wrote_narration: bool,
 }
 
 impl Export {
+    fn write_narration(
+        &mut self,
+        out: &mut String,
+        session: &Session,
+        block: &narration::Block,
+        address: &str,
+        round: &str,
+        answer: bool,
+    ) {
+        block.markdown(out, address, answer);
+        self.wrote_narration = true;
+        if self.bundled {
+            self.narration
+                .push(block.index(session, address, round, answer));
+        }
+    }
+
     fn spill(
         &mut self,
         path: String,
@@ -633,6 +657,20 @@ fn group_rounds(session: &Session) -> (usize, BTreeMap<usize, Vec<RoundResource<
     (turn_count, turns)
 }
 
+fn recorded_round_duration(session: &Session, round: RoundResource<'_>) -> Option<u128> {
+    if is_codex_session(session) {
+        return round
+            .duration()
+            .map(|(duration, _)| duration.as_millis())
+            .or_else(|| codex::round_elapsed(session, round, 2));
+    }
+    let end = request_records(round, "request_end").last()?;
+    end.duration_ms.map(u128::from).or_else(|| {
+        let start = request_records(round, "request_start").find_map(timestamp)?;
+        elapsed(start, timestamp(end)?)
+    })
+}
+
 fn saved_answer_round<'a>(
     turns: &BTreeMap<usize, Vec<RoundResource<'a>>>,
     saved: &SavedSession,
@@ -772,6 +810,9 @@ fn round_text(
                         })
                 })
         };
+    }
+    if round.round().narration.is_some() {
+        return result;
     }
     let executions: Vec<_> = round.executions().collect();
     for message in model.outputs {
@@ -917,7 +958,9 @@ fn render_markdown(
         .find(|record| record.event == "session_end")
         .and_then(|record| session.raw_record_value(record.line));
     let (turn_count, turns) = group_rounds(session);
-    slice.validate(&turns, turn_count)?;
+    let narration =
+        narration::Narration::read(session, &turns, payloads, slice.selects_narration());
+    let picks = slice.resolve(&turns, turn_count, &narration)?;
     let saved_answer_round = saved_answer_round(&turns, saved, payloads);
     let errors = if slice.is_active() && slice.whole_round() {
         Errors::read(session, &turns)
@@ -955,7 +998,58 @@ fn render_markdown(
                 round_window(round).or(context_window)
             };
             if !slice.includes(*turn, number) {
-                stats.line(&round_usage, context_window, index == 0, None);
+                let blocks = picks.blocks(*turn, number);
+                let answer = picks.answer(*turn, number);
+                if slice.narration()
+                    && slice.only != Some(Only::Failures)
+                    && (!blocks.is_empty() || answer)
+                {
+                    let duration = recorded_round_duration(session, round);
+                    let address = format!("t{turn}-r{number}");
+                    writeln!(body, "## Turn {turn} · Round {number}\n").unwrap();
+                    let line = stats.line(&round_usage, context_window, index == 0, duration);
+                    if slice.whole_round() {
+                        writeln!(body, "{line}\n").unwrap();
+                    }
+                    let data = &narration.rounds[&(*turn, number)];
+                    for (index, block) in data.blocks.iter().enumerate() {
+                        if blocks.contains(&(index + 1)) {
+                            export.write_narration(
+                                &mut body,
+                                session,
+                                block,
+                                &format!("{address}-b{}", index + 1),
+                                &address,
+                                false,
+                            );
+                        }
+                    }
+                    if answer {
+                        for block in &data.answers {
+                            export.write_narration(
+                                &mut body,
+                                session,
+                                block,
+                                &format!("t{turn}-answer"),
+                                &address,
+                                true,
+                            );
+                        }
+                    }
+                    export.rounds.push(RoundIndex {
+                        address,
+                        source_ids: source_ids(session, round.model().records()),
+                        system: None,
+                        fidelity_notes: Vec::new(),
+                        answer_source: None,
+                        duration_ms: slice.whole_round().then_some(duration).flatten(),
+                        usage: round.usage_value().filter(|_| slice.whole_round()).cloned(),
+                    });
+                    emitted_turn = true;
+                    turn_usage.add(&round_usage);
+                } else {
+                    stats.line(&round_usage, context_window, index == 0, None);
+                }
                 continue;
             }
             let mut evidence = if codex {
@@ -1000,6 +1094,19 @@ fn render_markdown(
                 }
             }
             writeln!(body, "## Turn {turn} · Round {number}\n").unwrap();
+            let ordered = round.round().narration.is_some();
+            let duration = ordered
+                .then(|| recorded_round_duration(session, round))
+                .flatten();
+            if ordered && slice.whole_round() {
+                writeln!(
+                    body,
+                    "{}\n",
+                    stats.line(&round_usage, context_window, index == 0, duration)
+                )
+                .unwrap();
+            }
+            let data = narration.rounds.get(&(*turn, number)).filter(|_| ordered);
             let text = if slice.narration() {
                 round_text(
                     session,
@@ -1067,7 +1174,13 @@ fn render_markdown(
                     Vec::new()
                 },
                 answer_source: text.answer_source,
+                duration_ms: duration.filter(|_| slice.whole_round()),
+                usage: round
+                    .usage_value()
+                    .filter(|_| ordered && slice.whole_round())
+                    .cloned(),
             });
+            let mut calls = Some(calls);
             if let Some(thinking) = text.thinking {
                 if bundled && thinking.text.chars().count() <= THINKING_CHARS {
                     writeln!(body, "{}\n", thinking.text).unwrap();
@@ -1101,13 +1214,51 @@ fn render_markdown(
                 .max();
             let start = request_records(round, "request_start").find_map(timestamp);
             let round_elapsed = if codex {
-                codex::round_elapsed(session, round)
+                codex::round_elapsed(session, round, 1)
             } else {
                 start.zip(end).and_then(|(start, end)| elapsed(start, end))
             };
-            export.tools(&mut body, session, saved, payloads, Some(&address), calls);
+            if let Some(data) = data.filter(|_| slice.narration()) {
+                for (index, block) in data.blocks.iter().enumerate() {
+                    export.write_narration(
+                        &mut body,
+                        session,
+                        block,
+                        &format!("{address}-b{}", index + 1),
+                        &address,
+                        false,
+                    );
+                    if block.has_boundary() {
+                        if let Some(calls) = calls.take() {
+                            export.tools(
+                                &mut body,
+                                session,
+                                saved,
+                                payloads,
+                                Some(&address),
+                                calls,
+                            );
+                        }
+                    }
+                }
+            }
+            if let Some(calls) = calls {
+                export.tools(&mut body, session, saved, payloads, Some(&address), calls);
+            }
             for answer in text.answers {
                 writeln!(body, "{}\n", answer.text).unwrap();
+            }
+            if let Some(data) = data.filter(|_| slice.narration()) {
+                for answer in &data.answers {
+                    export.write_narration(
+                        &mut body,
+                        session,
+                        answer,
+                        &format!("t{turn}-answer"),
+                        &address,
+                        true,
+                    );
+                }
             }
 
             if let Some(input) = round_usage.input {
@@ -1118,11 +1269,11 @@ fn render_markdown(
                 }
             }
             turn_usage.add(&round_usage);
-            if slice.whole_round() {
+            if slice.whole_round() && !ordered {
                 writeln!(
                     body,
                     "{}\n",
-                    stats.line(&round_usage, context_window, index == 0, round_elapsed)
+                    stats.line(&round_usage, context_window, index == 0, round_elapsed,)
                 )
                 .unwrap();
             }
@@ -1295,7 +1446,11 @@ fn render_markdown(
     }
     if !body.is_empty() {
         transcript.push('\n');
-        transcript.push_str(body.trim_end_matches('\n'));
+        if export.wrote_narration {
+            transcript.push_str(body.strip_suffix("\n\n").unwrap_or(&body));
+        } else {
+            transcript.push_str(body.trim_end_matches('\n'));
+        }
         transcript.push('\n');
     }
     if !bundled {
@@ -1324,6 +1479,9 @@ fn render_markdown(
     }
     if slice.is_active() {
         manifest["selection"] = slice.manifest();
+    }
+    if !export.narration.is_empty() {
+        manifest["narration"] = json!(export.narration);
     }
     let mut manifest = serde_json::to_vec_pretty(&manifest).expect("JSON manifest");
     manifest.push(b'\n');

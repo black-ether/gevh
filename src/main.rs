@@ -467,7 +467,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
              Listing and prefix lookup use --sessions-root DIR; default roots are GEV_AI_LOG_DIR or ~/.gev/sessions for Gev,\n\
              and CODEX_HOME/sessions or ~/.codex/sessions for Codex.\n\
              gevh --session gev|codex <file> --export-transcript --bundle --output <dir>\n\
-             Transcript exports accept --select LIST (t1,t2-r1,t3-r1..r4) and --only narration|tools|failures.\n\
+             Transcript exports accept --select LIST (t1,t2-r1,t3-r1..r4,t1-r1-b1,latest,answer,t1-answer)\n\
+             and --only narration|tools|failures.\n\
              Single-file exports accept --format markdown|ndjson and --max-bytes N.\n\
              With these options, single-file output defaults to stdout (also --output -).\n\
              --output FILE sets the output path; otherwise a filename is derived from\n\

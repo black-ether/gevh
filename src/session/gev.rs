@@ -219,6 +219,7 @@ fn repository_metadata(value: &Value) -> Option<SessionRepository> {
 fn is_native_request(p: &Value, body: &Value) -> bool {
     p["protocol"].is_string()
         || body["native"].is_object()
+        || body["narration"]["version"].as_u64() == Some(1)
         || p["tool_calls"].is_array()
         || p["finish_reason"].is_string()
 }
@@ -616,6 +617,11 @@ fn native_request(
     let valid = parsed.as_ref().is_some_and(Value::is_object);
     let body = parsed.unwrap_or_default();
     if end {
+        let narration = super::narration::Capture::read(&body, n).map(|mut capture| {
+            capture.partial |= p["partial"] == true
+                || matches!(p["outcome"].as_str(), Some("error" | "failed" | "cancelled" | "canceled" | "interrupted"));
+            capture
+        });
         let finish_reason = body["native"]["finish_reason"]
             .as_str()
             .or_else(|| p["finish_reason"].as_str());
@@ -624,7 +630,21 @@ fn native_request(
             if let Some(reasoning) = body["reasoning"].as_str().filter(|text| !text.is_empty()) {
                 outputs.push(s.item(n, "reasoning", Value::String(reasoning.to_owned())));
             }
-            if let Some(content) = body["content"].as_str().filter(|text| !text.is_empty()) {
+            if let Some(capture) = &narration {
+                for role in ["commentary", "assistant"] {
+                    let content: String = capture
+                        .segments
+                        .iter()
+                        .filter(|segment| segment.role == role)
+                        .filter_map(|segment| segment.text.as_deref())
+                        .collect();
+                    if !content.is_empty() {
+                        let mut occurrence = s.item(n, "assistant", Value::String(content));
+                        occurrence.phase = (role == "commentary").then(|| SharedStr::from(role));
+                        outputs.push(occurrence);
+                    }
+                }
+            } else if let Some(content) = body["content"].as_str().filter(|text| !text.is_empty()) {
                 let mut occurrence = s.item(n, "assistant", Value::String(content.to_owned()));
                 occurrence.phase = match finish_reason {
                     Some("stop") => Some(SharedStr::from("final_answer")),
@@ -655,6 +675,7 @@ fn native_request(
                 round.gaps.push("redacted payload".into());
             }
             round.outputs = outputs;
+            round.narration = narration;
             if p["usage"].is_object() {
                 round.usage = Some(p["usage"].clone());
             }
@@ -1119,6 +1140,27 @@ pub(super) fn read(s: &mut Session, bytes: Option<Vec<u8>>, n: usize, p: &Value)
             if event == "turn_start" {
                 if let Some(question) = user_question(p) {
                     set_title_fallback(s, question);
+                }
+            }
+            if event == "turn_end" {
+                // Only the recorder's turn-end identity can promote ordered
+                // assistant text to a final answer, including during replay.
+                let answer_request = &p["answer_request_id"];
+                if id(answer_request).is_some() {
+                    insert_native_fields(&mut obs, p, &["answer_request_id"]);
+                    let model = s.activity_id(&Kind::Model, &turn, &key(answer_request, n));
+                    if let Some(index) = activity_index(s, &model) {
+                        if let Some(round) = s.activity_mut(index).round.as_mut() {
+                            for output in &mut round.outputs {
+                                if output.role == "assistant"
+                                    && (round.narration.is_none()
+                                        || output.phase.is_none())
+                                {
+                                    output.phase = Some(SharedStr::from("final_answer"));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             if let Some(t) = turn {

@@ -11,7 +11,9 @@
 //! placeholder clears only pins qualified to the retired placeholder.
 
 use super::*;
+use crate::data::Answer;
 use crate::session::flow::FlowPlace;
+use crate::session::semantic::Content;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2383,10 +2385,15 @@ impl App {
     }
 
     pub(crate) fn answer_viewport(&mut self, pane: crate::bsp::PaneId) -> &mut TextViewport {
-        let event = self.answer_session().and_then(|session| {
-            let id = self.answer_event()?.id;
-            Some(DetailTarget::new(session, DetailId::Demo(id)))
-        });
+        let event = if self.recorded_answer_view(pane).is_some() {
+            self.recorded_answer_turn(pane)
+                .map(|(session, turn, _)| DetailTarget::new(session, DetailId::Turn(turn.id().into())))
+        } else {
+            self.answer_session().and_then(|session| {
+                let id = self.answer_event()?.id;
+                Some(DetailTarget::new(session, DetailId::Demo(id)))
+            })
+        };
         let tab = self.ensure_answer_tab(pane);
         let viewport = self.win.answers.entry(tab).or_default();
         viewport.show(event);
@@ -2396,6 +2403,63 @@ impl App {
     pub(crate) fn answer_session(&self) -> Option<SessionId> {
         self.default_view_id()
             .and_then(|id| self.win.views.get(id).session)
+    }
+
+    pub(crate) fn recorded_answer_view(&self, pane: crate::bsp::PaneId) -> Option<SessionViewId> {
+        let view = self
+            .pane_session_view(pane)
+            .or_else(|| self.default_view_id())?;
+        let snapshot = self.view_record(view)?.snapshot()?;
+        snapshot.access().turns().next().map(|_| view)
+    }
+
+    fn recorded_answer_turn(
+        &self,
+        pane: crate::bsp::PaneId,
+    ) -> Option<(SessionId, crate::session::TurnResource<'_>, bool)> {
+        let view = self.recorded_answer_view(pane)?;
+        let state = self.win.views.get(view);
+        let session = state.session?;
+        let snapshot = self.ws.get(session)?.snapshot()?;
+        let access = snapshot.access();
+        let gev = snapshot.source.starts_with("gev:");
+        let turn = state
+            .sel
+            .filter(|&slot| slot < self.slots(state))
+            .and_then(|slot| match self.slot_id(view, slot).id {
+                DetailId::Turn(id) => access.turn(&id),
+                DetailId::Imported(id) => access
+                    .round(&id)
+                    .or_else(|| access.round(access.activity(&id)?.owner_round_id()?))?
+                    .parent_turn(),
+                DetailId::Input { round, .. } => access.round(&round)?.parent_turn(),
+                DetailId::Execution(id) => access.execution(&id)?.round()?.parent_turn(),
+                _ => None,
+            })
+            .or_else(|| {
+                access
+                    .turns()
+                    .filter(|turn| {
+                        turn.final_answers()
+                            .any(|answer| !gev || answer.round().gev_answer_end().is_some())
+                    })
+                    .last()
+            })
+            .or_else(|| access.turns().last())?;
+        Some((session, turn, gev))
+    }
+
+    pub(crate) fn recorded_answer(&self, pane: crate::bsp::PaneId) -> Option<Answer> {
+        let (_, turn, gev) = self.recorded_answer_turn(pane)?;
+        let answer = turn
+            .final_answers()
+            .filter(|answer| !gev || answer.round().gev_answer_end().is_some())
+            .last()?;
+        let Content::Message(message) = answer.semantic().content else {
+            return None;
+        };
+        let text = message.body.parts?.join("\n");
+        (!text.is_empty()).then_some(Answer::Markdown(text))
     }
 
     /// The demo clock of the session the Answer pane belongs to.

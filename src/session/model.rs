@@ -193,6 +193,8 @@ pub struct Round {
     pub usage: Option<Value>,
     pub sampled_through: Option<u64>,
     pub window: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) narration: Option<super::narration::Capture>,
 }
 
 #[derive(Clone, Serialize, PartialEq, Debug)]

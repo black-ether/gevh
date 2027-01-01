@@ -1,4 +1,4 @@
-use super::{RoundResource, Session};
+use super::{narration::Narration, RoundResource, Session};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -21,11 +21,40 @@ pub struct Slice {
 
 struct Selector {
     label: String,
-    turn: usize,
-    rounds: Option<(usize, usize)>,
+    target: Target,
 }
 
-impl Selector {
+enum Target {
+    Rounds {
+        turn: usize,
+        rounds: Option<(usize, usize)>,
+    },
+    Block {
+        turn: usize,
+        round: usize,
+        block: usize,
+    },
+    Latest,
+    Answer(Option<usize>),
+}
+
+#[derive(Default)]
+pub(super) struct Picks {
+    blocks: HashMap<(usize, usize), Vec<usize>>,
+    answers: Vec<(usize, usize)>,
+}
+
+impl Picks {
+    pub fn blocks(&self, turn: usize, round: usize) -> &[usize] {
+        self.blocks.get(&(turn, round)).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn answer(&self, turn: usize, round: usize) -> bool {
+        self.answers.contains(&(turn, round))
+    }
+}
+
+impl Target {
     fn parse(label: &str) -> Option<Self> {
         let positive = |value: &str| {
             if !value.bytes().all(|b| b.is_ascii_digit()) {
@@ -33,8 +62,23 @@ impl Selector {
             }
             value.parse::<usize>().ok().filter(|&number| number > 0)
         };
+        match label {
+            "latest" => return Some(Self::Latest),
+            "answer" => return Some(Self::Answer(None)),
+            _ => {}
+        }
         let input = label.strip_prefix('t')?;
+        if let Some(turn) = input.strip_suffix("-answer") {
+            return Some(Self::Answer(Some(positive(turn)?)));
+        }
         let (turn, rounds) = if let Some((turn, rounds)) = input.split_once("-r") {
+            if let Some((round, block)) = rounds.split_once("-b") {
+                return Some(Self::Block {
+                    turn: positive(turn)?,
+                    round: positive(round)?,
+                    block: positive(block)?,
+                });
+            }
             let (first, last) = match rounds.split_once("..r") {
                 Some((first, last)) => (positive(first)?, positive(last)?),
                 None => {
@@ -49,8 +93,7 @@ impl Selector {
         } else {
             (input, None)
         };
-        Some(Self {
-            label: label.into(),
+        Some(Self::Rounds {
             turn: positive(turn)?,
             rounds,
         })
@@ -69,7 +112,11 @@ impl Slice {
         let mut selection = Vec::new();
         if let Some(list) = select {
             for label in list.split(',').map(str::trim) {
-                selection.push(Selector::parse(label).ok_or_else(|| unknown(label))?);
+                let target = Target::parse(label).ok_or_else(|| unknown(label))?;
+                selection.push(Selector {
+                    label: label.into(),
+                    target,
+                });
             }
         }
         Ok(Self { selection, only })
@@ -79,29 +126,62 @@ impl Slice {
         !self.selection.is_empty() || self.only.is_some()
     }
 
-    pub(super) fn validate(
+    pub(super) fn selects_narration(&self) -> bool {
+        self.selection
+            .iter()
+            .any(|entry| !matches!(entry.target, Target::Rounds { .. }))
+    }
+
+    pub(super) fn resolve(
         &self,
         turns: &BTreeMap<usize, Vec<RoundResource<'_>>>,
         turn_count: usize,
-    ) -> io::Result<()> {
+        narration: &Narration,
+    ) -> io::Result<Picks> {
+        let mut picks = Picks::default();
         for entry in &self.selection {
-            let count = turns.get(&entry.turn).map_or(0, Vec::len);
-            if (entry.turn > turn_count && count == 0)
-                || entry.rounds.is_some_and(|(_, last)| last > count)
-            {
-                return Err(unknown(&entry.label));
+            match entry.target {
+                Target::Rounds { turn, rounds } => {
+                    let count = turns.get(&turn).map_or(0, Vec::len);
+                    if (turn > turn_count && count == 0)
+                        || rounds.is_some_and(|(_, last)| last > count)
+                    {
+                        return Err(unknown(&entry.label));
+                    }
+                }
+                Target::Block { turn, round, block } => {
+                    if narration
+                        .rounds
+                        .get(&(turn, round))
+                        .is_none_or(|data| block > data.blocks.len())
+                    {
+                        return Err(unknown(&entry.label));
+                    }
+                    picks.blocks.entry((turn, round)).or_default().push(block);
+                }
+                Target::Latest => {
+                    if let Some((round, block)) = narration.latest() {
+                        picks.blocks.entry(round).or_default().push(block);
+                    }
+                }
+                Target::Answer(turn) => {
+                    if turn.is_some_and(|turn| turn > turn_count) {
+                        return Err(unknown(&entry.label));
+                    }
+                    if let Some(address) = narration.answer(turn) {
+                        picks.answers.push(address);
+                    }
+                }
             }
         }
-        Ok(())
+        Ok(picks)
     }
 
     pub(super) fn includes(&self, turn: usize, round: usize) -> bool {
         self.selection.is_empty()
             || self.selection.iter().any(|entry| {
-                entry.turn == turn
-                    && entry
-                        .rounds
-                        .is_none_or(|(first, last)| (first..=last).contains(&round))
+                matches!(entry.target, Target::Rounds { turn: selected, rounds } if
+                    selected == turn && rounds.is_none_or(|(first, last)| (first..=last).contains(&round)))
             })
     }
 

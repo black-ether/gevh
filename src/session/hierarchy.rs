@@ -1001,6 +1001,22 @@ impl<'a> RoundChild<'a> {
 }
 
 impl<'a> RoundResource<'a> {
+    pub(crate) fn gev_answer_end(&self) -> Option<&'a super::Observation> {
+        let end = self
+            .model()
+            .records()
+            .iter()
+            .rfind(|record| record.event == "request_end")?;
+        let request = super::id(end.native.get("request_id")?)?;
+        let turn = self.parent_turn()?;
+        let turn_end = turn
+            .records()
+            .iter()
+            .rfind(|record| record.event == "turn_end")?;
+        let answer_request = super::id(turn_end.native.get("answer_request_id")?)?;
+        (request == answer_request).then_some(turn_end)
+    }
+
     fn projected(&self) -> &'a super::projection::RoundProjection {
         let projection = self.session.semantic_projection();
         let round_index = projection

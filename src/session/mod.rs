@@ -14,6 +14,7 @@ pub(crate) mod hierarchy;
 pub(crate) mod live;
 mod markdown;
 mod model;
+pub(crate) mod narration;
 #[cfg(test)]
 mod native_tests;
 mod operations;

@@ -672,8 +672,7 @@ impl App {
     }
 
     /// The displayed tabs of a pane, in strip order, in the compatibility
-    /// vocabulary. Unsupported Answer/System tabs remembered by an imported
-    /// layout are not displayed and are filtered out here.
+    /// vocabulary. Tabs unavailable for the current session are filtered out.
     pub(super) fn open_tabs(
         &self,
         id: crate::bsp::PaneId,
@@ -692,8 +691,12 @@ impl App {
         self.effective_tab(self.win.layout.focus()).is_some()
     }
 
-    fn supports_tab_in(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> bool {
-        !self.pane_imported(pane) || !matches!(kind, pane::Kind::Answer | pane::Kind::System)
+    pub(crate) fn supports_tab_in(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> bool {
+        match kind {
+            pane::Kind::System => !self.pane_imported(pane),
+            pane::Kind::Answer => !self.pane_imported(pane) || self.recorded_answer_view(pane).is_some(),
+            _ => true,
+        }
     }
 
     #[cfg(test)]

@@ -1,8 +1,9 @@
 use super::slice::{Errors, RecordedError};
 use super::tools::{hex, round_calls, CallEvidence};
 use super::{
-    codex, group_rounds, is_codex_session, line_source_ids, round_text, saved_answer_round,
-    source_ids, with_turn_id, Only, Passage, Payloads, RoundEvidence, SavedSession, Session, Slice,
+    codex, group_rounds, is_codex_session, line_source_ids, recorded_round_duration, round_text,
+    saved_answer_round, source_ids, with_turn_id, Only, Passage, Payloads, RoundEvidence,
+    SavedSession, Session, Slice,
 };
 use serde_json::{json, Value};
 use std::fmt::Write as _;
@@ -16,7 +17,9 @@ pub(super) fn render(
 ) -> io::Result<String> {
     let codex = is_codex_session(session);
     let (turn_count, turns) = group_rounds(session);
-    slice.validate(&turns, turn_count)?;
+    let narration_blocks =
+        super::narration::Narration::read(session, &turns, payloads, slice.selects_narration());
+    let picks = slice.resolve(&turns, turn_count, &narration_blocks)?;
     let answer_round = saved_answer_round(&turns, saved, payloads);
     let errors = if slice.whole_round() {
         Errors::read(session, &turns)
@@ -84,7 +87,14 @@ pub(super) fn render(
     for (&turn, rounds) in &turns {
         for (index, &round) in rounds.iter().enumerate() {
             let number = index + 1;
-            if !slice.includes(turn, number) {
+            let whole = slice.includes(turn, number);
+            let blocks = picks.blocks(turn, number);
+            let answer = picks.answer(turn, number);
+            if !whole
+                && (!slice.narration()
+                    || slice.only == Some(Only::Failures)
+                    || (blocks.is_empty() && !answer))
+            {
                 continue;
             }
             let mut evidence = if codex {
@@ -92,7 +102,7 @@ pub(super) fn render(
             } else {
                 RoundEvidence::read(round, payloads)
             };
-            let calls = if slice.tools() {
+            let calls = if whole && slice.tools() {
                 round_calls(
                     session,
                     evidence.end,
@@ -110,7 +120,7 @@ pub(super) fn render(
                 continue;
             }
             let address = format!("t{turn}-r{number}");
-            let text = slice.narration().then(|| {
+            let text = (whole && slice.narration()).then(|| {
                 round_text(
                     session,
                     round,
@@ -130,6 +140,11 @@ pub(super) fn render(
                 "type": "round", "address": address, "source_ids": round_ids,
                 "turn": turn, "round": number,
             });
+            let ordered = round.round().narration.is_some();
+            if (ordered || !whole) && slice.whole_round() {
+                record["duration_ms"] = json!(recorded_round_duration(session, round));
+                record["usage"] = json!(round.usage_value());
+            }
             if slice.whole_round() && !evidence.fidelity_notes.is_empty() {
                 record["fidelity_notes"] = json!(evidence.fidelity_notes);
             }
@@ -145,7 +160,37 @@ pub(super) fn render(
                     narration(&mut out, session, &address, "thinking", passage, None);
                 }
             }
-            tool_rows(&mut out, session, saved, payloads, Some(&address), calls);
+            let mut calls = Some(calls);
+            let data = narration_blocks
+                .rounds
+                .get(&(turn, number))
+                .filter(|_| slice.narration() && (!whole || ordered));
+            if let Some(data) = data {
+                for (index, block) in data.blocks.iter().enumerate() {
+                    if (whole && ordered) || blocks.contains(&(index + 1)) {
+                        let block_address = format!("{address}-b{}", index + 1);
+                        push(
+                            &mut out,
+                            block.ndjson(session, &block_address, &address, false),
+                        );
+                        if whole && ordered && block.has_boundary() {
+                            if let Some(calls) = calls.take() {
+                                tool_rows(
+                                    &mut out,
+                                    session,
+                                    saved,
+                                    payloads,
+                                    Some(&address),
+                                    calls,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(calls) = calls {
+                tool_rows(&mut out, session, saved, payloads, Some(&address), calls);
+            }
             if let Some(text) = &text {
                 for passage in &text.answers {
                     narration(
@@ -155,6 +200,14 @@ pub(super) fn render(
                         "answer",
                         passage,
                         text.answer_source,
+                    );
+                }
+            }
+            if let Some(data) = data.filter(|_| (whole && ordered) || answer) {
+                for answer in &data.answers {
+                    push(
+                        &mut out,
+                        answer.ndjson(session, &format!("t{turn}-answer"), &address, true),
                     );
                 }
             }

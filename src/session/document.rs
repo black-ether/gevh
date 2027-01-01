@@ -5143,10 +5143,86 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
         render_consumed_input(&mut document, session, input, policy, &steering_keys);
     }
 
+    let narration = round.round().narration.as_ref();
+    let mut rendered_executions = false;
+    if let Some(capture) = narration {
+        if capture.partial || capture.malformed {
+            document.metrics("Narration capture incomplete".into(), None);
+        }
+        if capture
+            .segments
+            .windows(2)
+            .any(|pair| pair[0].frame == pair[1].frame)
+        {
+            document.metrics(
+                "Ordering within a recorded frame is unspecified".into(),
+                None,
+            );
+        }
+        let mut segments = capture.segments.iter().peekable();
+        while let Some(segment) = segments.next() {
+            if segment.role == "tool_batch" {
+                if !rendered_executions {
+                    for execution in round.executions() {
+                        render_execution(&mut document, session, &execution, policy);
+                    }
+                }
+                rendered_executions = true;
+            } else {
+                let final_answer = segment.role == "assistant" && round.gev_answer_end().is_some();
+                let (title, kind, category) = if final_answer {
+                    (
+                        "Final Answer",
+                        SectionKind::FinalAnswer,
+                        Category::AgentFeedback,
+                    )
+                } else if segment.role == "thinking" {
+                    ("Thinking", SectionKind::Thinking, Category::Thinking)
+                } else {
+                    (
+                        segment.label(),
+                        SectionKind::Progress,
+                        Category::AgentFeedback,
+                    )
+                };
+                let text = if let Some(text) = &segment.text {
+                    let mut text = text.clone();
+                    while segments
+                        .peek()
+                        .is_some_and(|next| next.role == segment.role && next.text.is_some())
+                    {
+                        text.push_str(segments.next().unwrap().text.as_deref().unwrap());
+                    }
+                    text
+                } else {
+                    segment.unavailable()
+                };
+                let stats = text_stats(&text);
+                document.push_section_kind(
+                    title,
+                    Some(kind),
+                    1,
+                    !final_answer && policy.collapse(category, stats.0, stats.1),
+                    None,
+                );
+                document.text(
+                    &text,
+                    Some(RevealSpec {
+                        record: capture.line,
+                        unit: RevealUnit::Text,
+                    }),
+                );
+            }
+        }
+    }
+
     for child in round.children() {
         match child {
             RoundChild::Input(_) => continue,
             RoundChild::Output(occurrence) => {
+                if narration.is_some() && matches!(occurrence.role(), "reasoning" | "assistant") {
+                    continue;
+                }
                 if occurrence.role().ends_with("_call") {
                     // Tool invocations are rendered once as structured
                     // executions from the shared hierarchy.
@@ -5193,11 +5269,13 @@ pub(crate) fn round(session: &Session, round: &RoundResource<'_>) -> Document {
                 }
             }
             RoundChild::Execution(execution) => {
-                render_execution(&mut document, session, &execution, policy);
+                if !rendered_executions {
+                    render_execution(&mut document, session, &execution, policy);
+                }
             }
         }
     }
-    for answer in &final_answers {
+    for answer in final_answers.iter().filter(|_| narration.is_none()) {
         let key = occurrence_key(answer.occurrence());
         if rendered_final.insert(key) {
             render_final_answer(&mut document, session, answer, policy);

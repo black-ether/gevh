@@ -609,7 +609,11 @@ fn record_timestamp(session: &Session, line: usize) -> Option<OffsetDateTime> {
         .and_then(|raw| parse_recorded_timestamp(raw))
 }
 
-pub(super) fn round_elapsed(session: &Session, round: RoundResource<'_>) -> Option<u128> {
+pub(super) fn round_elapsed(
+    session: &Session,
+    round: RoundResource<'_>,
+    minimum_timestamps: usize,
+) -> Option<u128> {
     let mut times = Vec::new();
     let mut add_record = |record: &crate::session::Observation| {
         if let Some(time) = record
@@ -633,6 +637,9 @@ pub(super) fn round_elapsed(session: &Session, round: RoundResource<'_>) -> Opti
                 add_record(record);
             }
         }
+    }
+    if times.len() < minimum_timestamps {
+        return None;
     }
     let start = times.iter().min().copied()?;
     let end = times.iter().max().copied()?;
