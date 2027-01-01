@@ -97,19 +97,25 @@ pub(crate) struct RepoSnapshot {
 }
 
 fn git(start: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
+    let mut command = Command::new("git");
+    command
         .arg("--no-optional-locks")
         .arg("-C")
         .arg(start)
-        .args(args)
-        .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                "git not found in PATH".to_owned()
-            } else {
-                format!("could not run git: {error}")
-            }
-        })?;
+        .args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "git not found in PATH".to_owned()
+        } else {
+            format!("could not run git: {error}")
+        }
+    })?;
     if output.status.success() {
         Ok(output.stdout)
     } else {

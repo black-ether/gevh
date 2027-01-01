@@ -76,12 +76,14 @@ mod tests {
     use std::process::Command;
 
     fn git_cmd(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .status()
-            .expect("git command");
+        let mut command = Command::new("git");
+        command.arg("-C").arg(dir).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        let status = command.status().expect("git command");
         assert!(status.success(), "git {args:?} failed");
     }
 

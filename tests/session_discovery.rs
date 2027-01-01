@@ -5,6 +5,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    command
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -20,7 +30,7 @@ impl TestDir {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+        let mut command = hidden_command(env!("CARGO_BIN_EXE_gevh"));
         command.current_dir(&self.0).args(["--session", "gev"]);
         command
     }
@@ -371,7 +381,7 @@ fn export_prefers_existing_file_or_directory_to_matching_prefix() {
 }
 
 fn codex_command(temp: &TestDir) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+    let mut command = hidden_command(env!("CARGO_BIN_EXE_gevh"));
     command.current_dir(&temp.0).args(["--session", "codex"]);
     command
 }
@@ -545,7 +555,7 @@ fn codex_export_resolves_id_and_rollout_filename_prefix_with_path_precedence() {
                         }
                     } else {
                         let relative = path
-                            .strip_prefix(&temp.0.join(name))
+                            .strip_prefix(temp.0.join(name))
                             .unwrap()
                             .to_string_lossy()
                             .replace('\\', "/");

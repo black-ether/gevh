@@ -3082,9 +3082,13 @@ impl App {
             format!("file://{}", target)
         };
         #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", &url])
-            .spawn();
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &url])
+                .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                .spawn();
+        }
         #[cfg(target_os = "macos")]
         let _ = std::process::Command::new("open").arg(&url).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]

@@ -7,6 +7,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    command
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -371,7 +381,7 @@ fn transcript_cli_accepts_gev_directories_in_both_modes() {
     let binary = env!("CARGO_BIN_EXE_gevh");
     let fixture = "tests/fixtures/gev/bundle";
     let run = |input: &Path, output: &Path, bundle: bool| {
-        let mut command = Command::new(binary);
+        let mut command = hidden_command(binary);
         command
             .args(["--session", "gev"])
             .arg(input)
@@ -419,7 +429,7 @@ const BUNDLE_FIXTURE: &str = "tests/fixtures/gev/bundle";
 const COMPLETENESS_FIXTURE: &str = "tests/fixtures/gev/completeness";
 
 fn export_cli(input: impl AsRef<Path>) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+    let mut command = hidden_command(env!("CARGO_BIN_EXE_gevh"));
     command
         .args(["--session", "gev"])
         .arg(input.as_ref())
@@ -978,7 +988,7 @@ const CODEX_BUNDLE_FIXTURE: &str =
     "tests/fixtures/codex/bundle/rollout-2026-12-30T00-00-00-codex-bundle-fixture.jsonl";
 
 fn codex_command(input: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gevh"));
+    let mut command = hidden_command(env!("CARGO_BIN_EXE_gevh"));
     command
         .args(["--session", "codex"])
         .arg(input)

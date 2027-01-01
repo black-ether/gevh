@@ -451,13 +451,18 @@ impl App {
         };
         // Detached: the editor outlives the popup and gevh itself, and its
         // stdio must not fight the TUI for the terminal.
-        match std::process::Command::new(&program)
+        let mut command = std::process::Command::new(&program);
+        command
             .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        match command.spawn() {
             Ok(_) => {
                 self.feedback = Some(match self.editor_mode {
                     EditorMode::Default => format!("Opened {path} in the default app"),
@@ -589,6 +594,17 @@ mod tests {
         }
     }
 
+    fn test_git(root: &std::path::Path, args: &[&str]) {
+        let mut command = std::process::Command::new("git");
+        command.arg("-C").arg(root).args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        }
+        assert!(command.output().unwrap().status.success());
+    }
+
     #[test]
     fn selection_follows_its_file_and_new_files_pop() {
         let mut app = App::new();
@@ -632,23 +648,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("gevh-changes-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
+        test_git(&root, &["init", "-q"]);
+        test_git(&root, &["config", "user.email", "test@example.com"]);
+        test_git(&root, &["config", "user.name", "Test"]);
         std::fs::write(root.join("src/app.rs"), "one\nlet x = 1;\nthree\n").unwrap();
         std::fs::write(root.join("gone.txt"), "bye\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-qm", "init"]);
         std::fs::write(root.join("src/app.rs"), "one\nlet x = 2;\nthree\nfour\n").unwrap();
         std::fs::write(root.join("fresh.txt"), "new\n").unwrap();
         std::fs::remove_file(root.join("gone.txt")).unwrap();
@@ -823,25 +829,15 @@ mod tests {
         let root = std::env::temp_dir().join(format!("gevh-tree-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q"]);
-        git(&["config", "user.email", "test@example.com"]);
-        git(&["config", "user.name", "Test"]);
+        test_git(&root, &["init", "-q"]);
+        test_git(&root, &["config", "user.email", "test@example.com"]);
+        test_git(&root, &["config", "user.name", "Test"]);
         std::fs::write(root.join("src/app.rs"), "one\ntwo\n").unwrap();
         std::fs::write(root.join("src/ui.rs"), "a\nb\nc\n").unwrap();
         std::fs::write(root.join("src/style.css"), "x {}\n").unwrap();
         std::fs::write(root.join("notes.md"), "hi\n").unwrap();
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
+        test_git(&root, &["add", "."]);
+        test_git(&root, &["commit", "-qm", "init"]);
         std::fs::write(root.join("src/app.rs"), "one\ntwo\nthree\n").unwrap();
         std::fs::write(root.join("src/fresh.rs"), "new\n").unwrap();
 
@@ -967,6 +963,8 @@ mod tests {
         let text = frame_text(&frame(&mut app, 120, 36));
         assert!(text.contains("✎ edit"), "{text}");
         let button = app.hits.diff_edit_button.expect("edit button drawn");
+        #[cfg(not(unix))]
+        let _ = button;
 
         // Custom editor = a script that records its argument.
         #[cfg(unix)]
@@ -1036,14 +1034,7 @@ mod tests {
         std::fs::write(root.join("src/ui.rs"), "two\n").unwrap();
         // The tree lists repo files via git, so make it a repo.
         for args in [&["init", "-q"][..], &["add", "."][..]] {
-            assert!(std::process::Command::new("git")
-                .arg("-C")
-                .arg(&root)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success());
+            test_git(&root, args);
         }
 
         // Fake editor records every file it is asked to open.
@@ -1071,6 +1062,17 @@ mod tests {
         {
             app.editor_mode = EditorMode::Custom;
             app.editor_path = script.to_string_lossy().into_owned();
+        }
+        #[cfg(windows)]
+        {
+            app.editor_mode = EditorMode::Custom;
+            app.editor_path = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+                .join("System32")
+                .join("where.exe")
+                .to_string_lossy()
+                .into_owned();
         }
         let click = |app: &mut App, x: u16, y: u16| {
             app.handle_mouse(
