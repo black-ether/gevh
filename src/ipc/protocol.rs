@@ -2125,9 +2125,23 @@ fn is_timeout(error: &io::Error) -> bool {
 
 fn read_exact_deadline(
     stream: &dyn LocalStream,
-    mut buffer: &mut [u8],
+    buffer: &mut [u8],
     deadline: Instant,
     frame_started: bool,
+) -> Result<(), FrameError> {
+    read_exact_progress(stream, buffer, deadline, frame_started, None)
+}
+
+/// Like `read_exact_deadline`, but when `stall` is set each successful
+/// read pushes the deadline out by that much: the bound is on silence,
+/// not on total transfer time, so a large frame that keeps arriving
+/// is never cut off mid-transfer.
+fn read_exact_progress(
+    stream: &dyn LocalStream,
+    mut buffer: &mut [u8],
+    mut deadline: Instant,
+    frame_started: bool,
+    stall: Option<std::time::Duration>,
 ) -> Result<(), FrameError> {
     let mut read_any = false;
     while !buffer.is_empty() {
@@ -2150,6 +2164,9 @@ fn read_exact_deadline(
                 }
                 read_any = true;
                 buffer = &mut buffer[read..];
+                if let Some(stall) = stall {
+                    deadline = Instant::now() + stall;
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if is_timeout(&error) => {
@@ -2206,22 +2223,30 @@ pub(super) fn read_frame(
 ) -> Result<Vec<u8>, FrameError> {
     let mut header = [0u8; 4];
     read_exact_deadline(stream, &mut header, deadline, false)?;
-    read_frame_body(stream, max_body, deadline, header)
+    read_frame_body(stream, max_body, deadline, header, None)
 }
 
-/// An idle workspace may wait for a new message, but a partial message
-/// must finish within the sender's write budget.
+/// An idle workspace may wait for a new message. Once a message starts,
+/// it must keep arriving: `stall_timeout` bounds silence between reads,
+/// not total transfer time, so a max-size paste from a slow sender
+/// completes as long as it keeps progressing.
 pub(super) fn read_workspace_input(
     stream: &dyn LocalStream,
     max_body: usize,
     idle_deadline: Instant,
-    transfer_timeout: std::time::Duration,
+    stall_timeout: std::time::Duration,
 ) -> Result<Vec<u8>, FrameError> {
     let mut header = [0u8; 4];
     read_exact_deadline(stream, &mut header[..1], idle_deadline, false)?;
-    let deadline = Instant::now() + transfer_timeout;
-    read_exact_deadline(stream, &mut header[1..], deadline, true)?;
-    read_frame_body(stream, max_body, deadline, header)
+    let deadline = Instant::now() + stall_timeout;
+    read_exact_progress(
+        stream,
+        &mut header[1..],
+        deadline,
+        true,
+        Some(stall_timeout),
+    )?;
+    read_frame_body(stream, max_body, deadline, header, Some(stall_timeout))
 }
 
 fn read_frame_body(
@@ -2229,6 +2254,7 @@ fn read_frame_body(
     max_body: usize,
     deadline: Instant,
     header: [u8; 4],
+    stall: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, FrameError> {
     let declared = u32::from_be_bytes(header) as usize;
     if declared == 0 {
@@ -2241,7 +2267,7 @@ fn read_frame_body(
     body.try_reserve_exact(declared)
         .map_err(|_| FrameError::Io(io::Error::other("cannot reserve frame body")))?;
     body.resize(declared, 0);
-    read_exact_deadline(stream, &mut body, deadline, true)?;
+    read_exact_progress(stream, &mut body, deadline, true, stall)?;
     Ok(body)
 }
 

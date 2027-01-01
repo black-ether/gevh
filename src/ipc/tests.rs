@@ -806,6 +806,45 @@ fn framing_handles_partial_io_and_absolute_deadlines() {
 }
 
 #[test]
+fn workspace_input_deadline_bounds_stalls_not_total_transfer() {
+    // Steady progress: total transfer far exceeds the stall bound, but
+    // no single gap does, so the frame completes.
+    let body = [b'x'; 100];
+    let steady = ChunkReadStream {
+        chunks: Mutex::new(VecDeque::from(vec![framed_bytes(&body)])),
+        delay: Duration::from_millis(2),
+    };
+    let start = Instant::now();
+    let read = protocol::read_workspace_input(
+        &steady,
+        1024,
+        start + Duration::from_secs(5),
+        Duration::from_millis(30),
+    )
+    .unwrap();
+    assert_eq!(read, body);
+    assert!(
+        start.elapsed() > Duration::from_millis(100),
+        "transfer did not actually outlast the stall bound: {:?}",
+        start.elapsed()
+    );
+
+    // A silent gap longer than the stall bound still fails.
+    let stalled = ChunkReadStream {
+        chunks: Mutex::new(VecDeque::from(vec![framed_bytes(&body)])),
+        delay: Duration::from_millis(50),
+    };
+    let error = protocol::read_workspace_input(
+        &stalled,
+        1024,
+        Instant::now() + Duration::from_secs(5),
+        Duration::from_millis(30),
+    )
+    .unwrap_err();
+    assert!(matches!(error, protocol::FrameError::Deadline), "{error:?}");
+}
+
+#[test]
 fn slow_partial_client_is_bounded_by_connection_deadline() {
     let (_base, root) = runtime_root("ipc-slow-client");
     let limits = ServerLimits {
