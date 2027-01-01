@@ -39,6 +39,26 @@ impl App {
             self.border_color_edit = Some(edit);
             return;
         }
+        // Editor-path text entry swallows keys (Tab included) until saved
+        // or cancelled, like the border-color edit above.
+        if self.settings_page == Editor {
+            if let Some(mut input) = self.editor_path_edit.take() {
+                match key.code {
+                    KeyCode::Enter => {
+                        self.editor_path = input.text.iter().collect::<String>().trim().to_owned();
+                        if !self.editor_path.is_empty() {
+                            self.editor_mode = EditorMode::Custom;
+                        }
+                    }
+                    KeyCode::Esc => {}
+                    _ => {
+                        input.edit(key);
+                        self.editor_path_edit = Some(input);
+                    }
+                }
+                return;
+            }
+        }
         match (key.code, key.modifiers) {
             (KeyCode::Tab, KeyModifiers::NONE) => {
                 let next = self.settings_page.adjacent(false);
@@ -119,6 +139,18 @@ impl App {
             }
             (Recording, KeyCode::Char('2')) => {
                 self.set_terminal_output_recording(!self.record_terminal_output);
+            }
+            (Editor, KeyCode::Char('1')) => {
+                self.editor_mode = match self.editor_mode {
+                    EditorMode::Default => EditorMode::Custom,
+                    EditorMode::Custom => EditorMode::Default,
+                };
+            }
+            (Editor, KeyCode::Char('2')) => {
+                self.editor_path_edit = Some(PromptInput {
+                    text: self.editor_path.chars().collect(),
+                    cursor: self.editor_path.chars().count(),
+                });
             }
             _ => {}
         }
@@ -365,6 +397,11 @@ impl App {
                 }
                 _ => {}
             }
+            return;
+        }
+        // The diff window is modal: its keys win over shell Esc/Ctrl+C and
+        // the global Esc-return-to-Session below.
+        if self.changes.diff.is_some() && self.handle_diff_key(key) {
             return;
         }
         if self.notepad_editing_focus() && self.handle_notepad_key(key, viewport_h) {
@@ -634,7 +671,7 @@ impl App {
                         self.open_discover_menu();
                     }
                 }
-                KeyCode::Char(number @ '1'..='6') if key.modifiers.is_empty() => {
+                KeyCode::Char(number @ '1'..='7') if key.modifiers.is_empty() => {
                     self.choose_tab_type((number as u8 - b'1') as usize);
                 }
                 _ => {}
@@ -749,6 +786,10 @@ impl App {
                 self.set_kind(pane::Kind::Detail);
                 return;
             }
+            KeyCode::Char('g') if alt => {
+                self.set_kind(pane::Kind::Changes);
+                return;
+            }
             KeyCode::Char('f') if ctrl => {
                 self.open_session_search();
                 return;
@@ -772,6 +813,10 @@ impl App {
             _ => {}
         }
 
+        if self.kind() == pane::Kind::Changes {
+            self.handle_changes_key(key);
+            return;
+        }
         if matches!(self.kind(), pane::Kind::Notepad | pane::Kind::Empty) {
             return;
         }

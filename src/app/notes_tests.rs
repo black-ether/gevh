@@ -351,10 +351,10 @@ fn close_and_reopen_notes_reuses_open_document_and_titles() {
     assert!(note_file(&notes, &alpha_id).is_file());
     assert!(note_file(&notes, &beta_id).is_file());
 
-    // Reopen through the unified Notepad entry: tab menu -> 6 Notepad -> picker.
+    // Reopen through the unified Notepad entry: tab menu -> 7 Notepad -> picker.
     app.win.layout.set_focus(pane);
     app.tab_menu = Some((pane, Rect::new(2, 2, 8, 1)));
-    key(&mut app, KeyCode::Char('6'), KeyModifiers::NONE);
+    key(&mut app, KeyCode::Char('7'), KeyModifiers::NONE);
     assert!(app.note_menu.is_some());
     let index = app
         .saved_notes()

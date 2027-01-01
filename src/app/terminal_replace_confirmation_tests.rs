@@ -418,7 +418,7 @@ fn shared_terminal_still_visible_in_another_tab_replaces_without_confirmation() 
     let mut terminal = Terminal::new(TestBackend::new(140, 24)).unwrap();
 
     right_click_shell(&mut app, &mut terminal, pane, shell);
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     assert!(app.note_menu.is_some());
     key(&mut app, KeyCode::Enter); // New note
 
@@ -483,7 +483,7 @@ fn stale_original_tab_preserves_terminal_and_reports_reason() {
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
 
     right_click_shell(&mut app, &mut terminal, pane, shell);
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     key(&mut app, KeyCode::Enter); // New note
     assert!(app.pending_terminal_replace.is_some());
 
@@ -565,7 +565,7 @@ fn stale_saved_note_destination_preserves_terminal_and_defers_loading() {
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
 
     right_click_shell(&mut app, &mut terminal, pane, shell);
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     draw(&mut app, &mut terminal);
     let (_, _) = app.hits.note_menu.expect("note picker drawn");
     key(&mut app, KeyCode::Down);

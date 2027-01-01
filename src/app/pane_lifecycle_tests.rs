@@ -94,6 +94,7 @@ fn closing_last_session_and_detail_tabs_is_supported() {
             pane::Kind::Detail,
             pane::Kind::Answer,
             pane::Kind::System,
+            pane::Kind::Changes,
         ] {
             if other != kind {
                 if let Some(tab) = app.tab_id_for_kind(pane, other) {

@@ -165,6 +165,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     if app.show_bottom_bar {
         draw_bottom_bar(frame, app, chunks[4], &mut hits);
     }
+    if app.changes.diff.is_some() {
+        draw_diff_popup(frame, app, &mut hits);
+    }
     if app.detail_settings_menu.is_some() {
         draw_detail_settings_popup(frame, app, &palette, &mut hits);
     }
@@ -601,12 +604,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             popup,
         );
         hits.notepad_paste_menu = Some((popup, first));
-        for (offset, destination) in destinations
-            .iter()
-            .skip(first)
-            .take(visible)
-            .enumerate()
-        {
+        for (offset, destination) in destinations.iter().skip(first).take(visible).enumerate() {
             let row_y = popup.y + 1 + offset as u16;
             if row_y < popup.bottom().saturating_sub(1) {
                 hits.notepad_paste_menu_rows.push((
@@ -1049,8 +1047,7 @@ fn draw_discard_confirmation(frame: &mut Frame, app: &mut App) {
                 .into_iter()
                 .flat_map(|strip| strip.tabs().iter())
                 .filter(|tab| {
-                    tab.kind() == crate::app::TabKind::Notepad
-                        && app.notepad_tab_dirty(tab.id())
+                    tab.kind() == crate::app::TabKind::Notepad && app.notepad_tab_dirty(tab.id())
                 })
                 .count();
             format!(
@@ -1182,9 +1179,7 @@ fn note_conflict_message(app: &App, prompt: &NoteConflictPrompt) -> String {
                 lines.push(format!("Note \"{title}\" exists but could not be read."));
                 lines.push(error.clone());
             }
-            Some(NoteAvailability::Missing) => {
-                lines.push(format!("Note \"{title}\" is missing."))
-            }
+            Some(NoteAvailability::Missing) => lines.push(format!("Note \"{title}\" is missing.")),
             _ => lines.push(format!("Note \"{title}\" is unavailable.")),
         }
         if matches!(availability, Some(NoteAvailability::Missing)) {
@@ -1196,17 +1191,15 @@ fn note_conflict_message(app: &App, prompt: &NoteConflictPrompt) -> String {
         match prompt.stage {
             NoteConflictStage::Choose => {
                 match &prompt.expected_disk {
-                    NoteDiskContent::Missing => lines.push(format!(
-                        "Note \"{title}\" was deleted outside gevh."
-                    )),
+                    NoteDiskContent::Missing => {
+                        lines.push(format!("Note \"{title}\" was deleted outside gevh."))
+                    }
                     NoteDiskContent::InvalidUtf8 { .. } => lines.push(format!(
                         "Note \"{title}\" changed outside gevh to invalid UTF-8."
                     )),
                     _ => lines.push(format!("Note \"{title}\" changed outside gevh.")),
                 }
-                lines.push(
-                    "Both the external file and your editor content are preserved.".into(),
-                );
+                lines.push("Both the external file and your editor content are preserved.".into());
                 if !prompt.reload_enabled() {
                     lines.push(
                         "Reload is unavailable because no readable disk version exists.".into(),
@@ -1329,12 +1322,7 @@ fn draw_note_conflict_prompt(frame: &mut Frame, app: &App, hits: &mut HitRects) 
     };
     frame.render_widget(
         Paragraph::new(hint).style(muted),
-        Rect::new(
-            inner_x,
-            area.bottom().saturating_sub(2),
-            inner_width,
-            1,
-        ),
+        Rect::new(inner_x, area.bottom().saturating_sub(2), inner_width, 1),
     );
 }
 
@@ -1349,8 +1337,8 @@ fn draw_confirmation(frame: &mut Frame, app: &App, message: &str, max_width: u16
         height,
     );
     let palette = app.theme.palette();
-    let prompt = Paragraph::new(message.to_owned())
-        .style(Style::new().fg(Color::White).bg(palette.surface));
+    let prompt =
+        Paragraph::new(message.to_owned()).style(Style::new().fg(Color::White).bg(palette.surface));
     frame.render_widget(Clear, area);
     if width >= 40 && height == 3 {
         frame.render_widget(prompt.block(Block::bordered()), area);
@@ -1374,6 +1362,7 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
         SettingsPage::Session => 15,
         SettingsPage::Monitoring => 8,
         SettingsPage::DataStorage => 14,
+        SettingsPage::Editor => 9,
     });
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
@@ -1532,6 +1521,26 @@ fn draw_settings(frame: &mut Frame, app: &App, hits: &mut HitRects) {
             (" Settings / Session ".into(), lines)
         }
         SettingsPage::DataStorage => storage_settings(app, area, hits),
+        SettingsPage::Editor => {
+            let path = match &app.editor_path_edit {
+                Some(input) => format!("{}▏", input.text.iter().collect::<String>()),
+                None if app.editor_path.is_empty() => "(not set)".to_owned(),
+                None => app.editor_path.clone(),
+            };
+            let lines = [
+                Line::from(format!(
+                    " 1 Open files with       {}",
+                    app.editor_mode.label()
+                )),
+                Line::from(format!(" 2 Editor path           {path}")),
+                Line::from("   The diff window's edit button opens files this way."),
+                Line::from("   Saving a path switches to Custom; Esc cancels editing."),
+            ]
+            .into_iter()
+            .chain(settings_navigation())
+            .collect();
+            (" Settings / Editor ".into(), lines)
+        }
         SettingsPage::Monitoring => {
             let lines = [
                 ("1 gev monitoring", app.gev_monitoring_enabled()),
@@ -3291,10 +3300,20 @@ fn draw_pane(
                     TabKind::Detail => " D ".to_owned(),
                     TabKind::Answer => " Feedback ".to_owned(),
                     TabKind::System => " Request ".to_owned(),
+                    TabKind::Changes => {
+                        let count = app.changes_count();
+                        if count > 0 {
+                            format!(" {FILE_GLYPH} {count} ")
+                        } else if inner.width < 60 {
+                            // Narrow panes: glyph only, so the tab row keeps
+                            // room for the wall mode controls.
+                            format!(" {FILE_GLYPH} ")
+                        } else {
+                            " Changes ".to_owned()
+                        }
+                    }
                     TabKind::Notepad => {
-                        let title = app
-                            .notepad_tab_title(tab.id())
-                            .unwrap_or("Notepad");
+                        let title = app.notepad_tab_title(tab.id()).unwrap_or("Notepad");
                         if app.notepad_tab_dirty(tab.id()) {
                             format!(" {title}* ")
                         } else {
@@ -3320,6 +3339,8 @@ fn draw_pane(
                         .fg(Color::Rgb(20, 22, 30))
                         .bg(palette.border)
                         .add_modifier(Modifier::BOLD)
+                } else if matches!(tab.kind(), TabKind::Changes) && app.changes_count() > 0 {
+                    Style::new().fg(CHANGES_ORANGE).add_modifier(Modifier::BOLD)
                 } else if light_pane {
                     Style::new().fg(palette_border_fg)
                 } else if focused {
@@ -3457,8 +3478,11 @@ fn draw_pane(
                         },
                     ));
                     let label_width = label.len() as u16;
-                    hits.mode_buttons
-                        .push((id, Rect::new(label_x, button.y, label_width, 1), mode));
+                    hits.mode_buttons.push((
+                        id,
+                        Rect::new(label_x, button.y, label_width, 1),
+                        mode,
+                    ));
                     label_x = label_x.saturating_add(label_width);
                 }
                 f.render_widget(Paragraph::new(Line::from(spans)), button);
@@ -3488,7 +3512,7 @@ fn draw_pane(
         }
         Kind::System => Rect::new(body.x + 2, body.y, body.width - 2, 1),
         Kind::Shell(_) => Rect::new(body.x, body.y, body.width - 1, body.height),
-        Kind::Empty | Kind::Notepad => Rect::default(),
+        Kind::Empty | Kind::Notepad | Kind::Changes => Rect::default(),
         _ => body,
     };
     match kind {
@@ -3510,6 +3534,7 @@ fn draw_pane(
         crate::app::pane::Kind::Detail => draw_detail_tab(f, app, id, body, term_bg, hits),
         crate::app::pane::Kind::Answer => draw_answer(f, app, id, body, term_bg),
         crate::app::pane::Kind::System => draw_system(f, app, body, term_bg, focused),
+        crate::app::pane::Kind::Changes => draw_changes(f, app, id, body, term_bg, hits),
         crate::app::pane::Kind::Notepad | crate::app::pane::Kind::Empty => {
             draw_notepad(f, app, id, body, term_bg, palette, kind, hits);
         }
@@ -3556,7 +3581,7 @@ fn draw_pane(
         }
     }
     if !kind_is_wall
-        && !matches!(kind, Kind::Empty | Kind::Notepad)
+        && !matches!(kind, Kind::Empty | Kind::Notepad | Kind::Changes)
         && !content.is_empty()
         && !matches!(kind, Kind::Shell(shell) if !app.ws.shells.contains_key(&shell))
     {
@@ -3887,13 +3912,8 @@ fn draw_notepad(
                 Some(number) => format!(" {:>digits$} ", number),
                 None => " ".repeat(gutter_width),
             };
-            f.buffer_mut().set_stringn(
-                editor.x,
-                y,
-                &label,
-                gutter_width,
-                gutter_style,
-            );
+            f.buffer_mut()
+                .set_stringn(editor.x, y, &label, gutter_width, gutter_style);
         }
         let line = lines[line_index];
         let slice = &text[line.start..line.end];
@@ -3921,9 +3941,7 @@ fn draw_notepad(
             let mut search_secondary = false;
             if search_active {
                 let grapheme_end = absolute + grapheme.len();
-                let match_start = search
-                    .matches
-                    .partition_point(|&(_, end)| end <= absolute);
+                let match_start = search.matches.partition_point(|&(_, end)| end <= absolute);
                 for (match_index, &(start, end)) in
                     search.matches.iter().enumerate().skip(match_start)
                 {
@@ -3973,9 +3991,9 @@ fn draw_notepad(
             }
         }
         if line_index == cursor_line {
-            let cursor_x = content.x.saturating_add(
-                (cursor_column as u16).min(content.width.saturating_sub(1)),
-            );
+            let cursor_x = content
+                .x
+                .saturating_add((cursor_column as u16).min(content.width.saturating_sub(1)));
             if cursor_x >= content.x && cursor_x < content.right() {
                 let cell = &mut f.buffer_mut()[(cursor_x, y)];
                 cell.set_style(cursor_style);
@@ -4519,10 +4537,7 @@ fn draw_notepad_settings_popup(
     }
     if lines.len() < usize::from(inner.height) {
         lines.push(Line::styled(
-            trunc(
-                " Enter/Space toggle · Esc close",
-                col_width,
-            ),
+            trunc(" Enter/Space toggle · Esc close", col_width),
             Style::new().fg(palette.muted),
         ));
     }
@@ -4705,16 +4720,8 @@ fn draw_search_bar(
         );
     }
     for (button, label, active) in [
-        (
-            prev,
-            " ↑ ",
-            model.submitted && model.match_count > 0,
-        ),
-        (
-            next,
-            " ↓ ",
-            model.submitted && model.match_count > 0,
-        ),
+        (prev, " ↑ ", model.submitted && model.match_count > 0),
+        (next, " ↓ ", model.submitted && model.match_count > 0),
         (close, " ✕ ", true),
     ] {
         if button.width > 0 {
@@ -5744,10 +5751,7 @@ fn draw_detail_content(
             );
         } else {
             f.render_widget(
-                Paragraph::new(Line::styled(
-                    label,
-                    DetailPalette::summary_header().bg(bg),
-                )),
+                Paragraph::new(Line::styled(label, DetailPalette::summary_header().bg(bg))),
                 area,
             );
         }
@@ -6042,7 +6046,13 @@ fn draw_detail_file_line(
             let text = shorten(&full, room.min(56));
             if text != "…" {
                 let text_w = UnicodeWidthStr::width(text.as_str()) as u16;
-                buf.set_stringn(x + 1, y, "↗", 1, Style::new().fg(DetailPalette::BLUE).bg(bg));
+                buf.set_stringn(
+                    x + 1,
+                    y,
+                    "↗",
+                    1,
+                    Style::new().fg(DetailPalette::BLUE).bg(bg),
+                );
                 buf.set_stringn(
                     x + 2,
                     y,
@@ -6250,10 +6260,7 @@ fn paint_detail_document(
         let line = &doc.lines[index];
         if let Some(line_bg) = line.style.bg {
             if line_bg != bg {
-                buf.set_style(
-                    Rect::new(out.x, y, out.width, 1),
-                    Style::new().bg(line_bg),
-                );
+                buf.set_style(Rect::new(out.x, y, out.width, 1), Style::new().bg(line_bg));
             }
         }
         let map = doc.maps.get(index);
@@ -6538,6 +6545,31 @@ fn draw_keys(f: &mut Frame, app: &App, area: Rect) {
             hints.push((hint(Enter, none), "Details"));
         }
         Kind::Empty | Kind::Notepad => {}
+        Kind::Changes => {
+            if app.changes.diff.is_some() {
+                hints.push((hint(Esc, none), "Close diff"));
+                hints.push(("j/k".to_owned(), "Scroll"));
+                hints.push((hint(Char('v'), none), "Single/side view"));
+                hints.push((hint(Char('e'), none), "Edit file"));
+            } else {
+                hints.push((hint(Enter, none), "Open file"));
+                hints.push(("Space".to_owned(), "Open file"));
+                hints.push((
+                    hint(Char('g'), none),
+                    if app.changes.tree_mode {
+                        "Grid view"
+                    } else {
+                        "Tree view"
+                    },
+                ));
+                hints.push((
+                    format!("{}/{}", hint(Char('+'), none), hint(Char('-'), none)),
+                    "Grid size",
+                ));
+                hints.push((hint(Char('r'), none), "Refresh"));
+            }
+            hints.push((hint(Char('g'), alt), "Changes"));
+        }
     }
 
     hints.extend([
@@ -6928,6 +6960,1118 @@ fn trunc(s: &str, max: usize) -> String {
     }
     out.push('…');
     out
+}
+
+// ---- Changes tab: modified-file tiles and the side-by-side diff window ----
+
+const CHANGES_ORANGE: Color = Color::Rgb(255, 149, 0);
+/// Newly created files, in grid and tree alike; modified stays orange.
+/// Green is the Detail palette's, so Changes and Detail agree.
+const CHANGES_GREEN: Color = DetailPalette::GREEN;
+const FILE_GLYPH: &str = "\u{f044}";
+
+/// Tiles and the diff window follow the pane border style: plain lines
+/// under modern borders, rounded under vintage.
+fn changes_border_type(app: &App) -> BorderType {
+    if app.border_style == crate::appearance::BorderStyle::Modern {
+        BorderType::Plain
+    } else {
+        BorderType::Rounded
+    }
+}
+
+fn centered(f: &mut Frame, area: Rect, line: Line, style: Style) {
+    if area.is_empty() {
+        return;
+    }
+    f.render_widget(
+        Paragraph::new(line)
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(style),
+        area,
+    );
+}
+
+fn fmt_size(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1_048_575 => format!("{:.1} KiB", bytes as f64 / 1024.0),
+        _ => format!("{:.1} MiB", bytes as f64 / 1_048_576.0),
+    }
+}
+
+fn fmt_ago(modified: std::time::SystemTime) -> String {
+    let secs = modified.elapsed().map_or(0, |age| age.as_secs());
+    match secs {
+        0..=4 => "just now".to_owned(),
+        5..=59 => format!("{secs}s ago"),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
+fn code_word(code: char) -> &'static str {
+    match code {
+        ' ' => "clean",
+        'M' => "modified",
+        'A' => "added",
+        'D' => "deleted",
+        'R' => "renamed",
+        'C' => "copied",
+        'U' => "conflict",
+        '?' => "untracked",
+        _ => "changed",
+    }
+}
+
+fn draw_changes(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    body: Rect,
+    bg: Color,
+    hits: &mut HitRects,
+) {
+    let palette = app.theme.palette();
+    if body.is_empty() {
+        return;
+    }
+    let snapshot = &app.changes.snapshot;
+    let count = snapshot.files.len() + snapshot.truncated;
+    let branch = snapshot.branch.as_deref().unwrap_or("");
+    let header = format!(
+        " {FILE_GLYPH} Changes  ·  {count} modified  ·  {branch}  ·  {}",
+        snapshot.root.display()
+    );
+    // Header controls at the right end: [⇄ tree] switch, plus grid size
+    // [−] ●●○○ [+] while the tile grid is showing.
+    let level = app.changes.grid_level.min(3);
+    let tree_mode = app.changes.tree_mode;
+    let controls_w = if tree_mode { 9u16 } else { 27u16 };
+    let header_w = body.width.saturating_sub(controls_w + 1);
+    f.buffer_mut().set_stringn(
+        body.x,
+        body.y,
+        trunc(&header, usize::from(header_w)),
+        usize::from(header_w),
+        Style::new().fg(CHANGES_ORANGE).bg(bg).bold(),
+    );
+    if body.width > controls_w + 8 {
+        let switch_label = if tree_mode {
+            " ⇄ grid "
+        } else {
+            " ⇄ tree "
+        };
+        let switch_rect = Rect::new(body.right() - controls_w, body.y, 8, 1);
+        f.buffer_mut().set_stringn(
+            switch_rect.x,
+            body.y,
+            switch_label,
+            8,
+            Style::new().fg(CHANGES_ORANGE).bg(palette.raised).bold(),
+        );
+        hits.changes_view_buttons.push((pane, switch_rect));
+    }
+    if !tree_mode && body.width > controls_w + 8 {
+        let cx = body.right() - 17;
+        let button = |f: &mut Frame, x: u16, label: &str, enabled: bool| {
+            f.buffer_mut().set_stringn(
+                x,
+                body.y,
+                label,
+                3,
+                Style::new()
+                    .fg(if enabled {
+                        CHANGES_ORANGE
+                    } else {
+                        palette.muted
+                    })
+                    .bg(palette.raised)
+                    .bold(),
+            );
+            Rect::new(x, body.y, 3, 1)
+        };
+        f.buffer_mut().set_stringn(
+            cx,
+            body.y,
+            "grid ",
+            5,
+            Style::new().fg(palette.muted).bg(bg),
+        );
+        let minus = button(f, cx + 5, " − ", level > 0);
+        hits.changes_grid_buttons.push((pane, -1, minus));
+        let dots: String = (0..4).map(|i| if i <= level { '●' } else { '○' }).collect();
+        f.buffer_mut().set_stringn(
+            cx + 9,
+            body.y,
+            &dots,
+            4,
+            Style::new().fg(CHANGES_ORANGE).bg(bg),
+        );
+        let plus = button(f, cx + 14, " + ", level < 3);
+        hits.changes_grid_buttons.push((pane, 1, plus));
+    }
+    if body.height < 3 {
+        return;
+    }
+    let area = Rect::new(body.x, body.y + 2, body.width, body.height - 2);
+
+    if let Some(error) = &snapshot.error {
+        let lines = vec![
+            Line::styled(FILE_GLYPH, Style::new().fg(palette.muted).bold()),
+            Line::raw(""),
+            Line::styled("No repository to watch", Style::new().bold()),
+            Line::styled(
+                trunc(error, usize::from(area.width.saturating_sub(4))),
+                Style::new().fg(palette.muted),
+            ),
+            Line::raw(""),
+            Line::styled(
+                "Launch gevh inside a git repository, open a session from one,",
+                Style::new().fg(palette.muted),
+            ),
+            Line::styled(
+                "or set GEVH_CHANGES_REPO to the repository path.",
+                Style::new().fg(palette.muted),
+            ),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::new().bg(bg)),
+            area,
+        );
+        return;
+    }
+    if snapshot.files.is_empty() {
+        let mid = Rect::new(
+            area.x,
+            area.y + area.height / 3,
+            area.width,
+            3.min(area.height),
+        );
+        centered(
+            f,
+            Rect::new(mid.x, mid.y, mid.width, 1),
+            Line::styled(FILE_GLYPH, Style::new().fg(palette.muted).bold()),
+            Style::new().bg(bg),
+        );
+        if mid.height > 2 {
+            centered(
+                f,
+                Rect::new(mid.x, mid.y + 2, mid.width, 1),
+                Line::styled(
+                    if snapshot.root.as_os_str().is_empty() {
+                        "Watching for changes…"
+                    } else {
+                        "Working tree clean"
+                    },
+                    Style::new().fg(palette.muted),
+                ),
+                Style::new().bg(bg),
+            );
+        }
+        return;
+    }
+
+    if tree_mode {
+        draw_changes_tree(f, app, pane, area, bg, hits);
+        return;
+    }
+
+    // Tile grid: big orange glyph, file name underneath; the grid level
+    // (header +/−) steps tile size and how much info each tile shows.
+    let (want_w, want_h) = [(14u16, 4u16), (20, 6), (28, 8), (38, 10)][usize::from(level)];
+    let tile_w = want_w.min(area.width).max(10.min(area.width));
+    let tile_h = want_h.min(area.height);
+    let cols = usize::from(((area.width + 1) / (tile_w + 1)).max(1));
+    let rows_visible = usize::from(((area.height + 1) / (tile_h + 1)).max(1));
+    app.changes.cols = cols;
+    let selected = app.selected_changes_index().unwrap_or(0);
+    let selected_row = selected / cols;
+    if selected_row < app.changes.scroll_rows {
+        app.changes.scroll_rows = selected_row;
+    } else if selected_row >= app.changes.scroll_rows + rows_visible {
+        app.changes.scroll_rows = selected_row + 1 - rows_visible;
+    }
+    let total_rows = snapshot.files.len().div_ceil(cols);
+    app.changes.scroll_rows = app
+        .changes
+        .scroll_rows
+        .min(total_rows.saturating_sub(rows_visible));
+    let first_row = app.changes.scroll_rows;
+    let selected_path = app.changes.selected.clone();
+
+    for (index, file) in snapshot.files.iter().enumerate() {
+        let row = index / cols;
+        if row < first_row || row >= first_row + rows_visible {
+            continue;
+        }
+        let col = (index % cols) as u16;
+        let tile = Rect::new(
+            area.x + col * (tile_w + 1),
+            area.y + (row - first_row) as u16 * (tile_h + 1),
+            tile_w,
+            tile_h,
+        );
+        if tile.right() > area.right() || tile.bottom() > area.bottom() {
+            continue;
+        }
+        let is_selected = selected_path.as_deref() == Some(file.path.as_str());
+        let pop_age = app.changes.popped.get(&file.path).map(|at| at.elapsed());
+        let tile_bg = match pop_age {
+            Some(age) if age < std::time::Duration::from_millis(300) => Color::Rgb(84, 48, 14),
+            Some(_) => Color::Rgb(58, 38, 18),
+            None if is_selected => palette.raised,
+            None => palette.surface,
+        };
+        let border = if is_selected || pop_age.is_some() {
+            CHANGES_ORANGE
+        } else {
+            palette.raised
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(changes_border_type(app))
+            .border_style(Style::new().fg(border))
+            .style(Style::new().bg(tile_bg));
+        let inner = block.inner(tile);
+        f.render_widget(block, tile);
+        hits.changes_tiles.push((pane, index, tile));
+        if inner.is_empty() {
+            continue;
+        }
+        let glyph_color = if file.is_new() {
+            CHANGES_GREEN
+        } else {
+            CHANGES_ORANGE
+        };
+        let name_style = if is_selected {
+            Style::new().fg(Color::White).bold()
+        } else {
+            Style::new().fg(Color::Rgb(220, 223, 228))
+        };
+        let muted = Style::new().fg(palette.muted);
+        let mut status_spans = vec![Span::styled(file.status_label().to_owned(), muted)];
+        if file.binary {
+            status_spans.push(Span::styled("  binary", muted));
+        } else if let (Some(added), Some(deleted)) = (file.additions, file.deletions) {
+            status_spans.push(Span::styled(
+                format!("  +{added}"),
+                Style::new().fg(CHANGES_GREEN),
+            ));
+            status_spans.push(Span::styled(
+                format!(" −{deleted}"),
+                Style::new().fg(Color::Rgb(248, 130, 130)),
+            ));
+        }
+        let meta = match (file.size_bytes, file.modified) {
+            (Some(size), Some(modified)) => {
+                format!("{}  ·  {}", fmt_size(size), fmt_ago(modified))
+            }
+            _ => "—".to_owned(),
+        };
+        let detail = match &file.old_path {
+            Some(old) => format!("from {old}"),
+            None if file.untracked() => "not tracked by git yet".to_owned(),
+            None => format!(
+                "staged: {}  ·  unstaged: {}",
+                code_word(file.index),
+                code_word(file.worktree)
+            ),
+        };
+        // Info shown grows with the grid level.
+        let lines: Vec<Line> = match level {
+            0 => vec![
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
+                Line::styled(
+                    trunc(file.file_name(), usize::from(inner.width)),
+                    name_style,
+                ),
+            ],
+            1 => vec![
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
+                Line::styled(
+                    trunc(file.file_name(), usize::from(inner.width)),
+                    name_style,
+                ),
+                Line::styled(trunc(file.dir(), usize::from(inner.width)), muted),
+                Line::from(status_spans),
+            ],
+            2 => vec![
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
+                Line::styled(
+                    trunc(file.file_name(), usize::from(inner.width)),
+                    name_style,
+                ),
+                Line::styled(trunc(file.dir(), usize::from(inner.width)), muted),
+                Line::from(status_spans),
+                Line::raw(""),
+                Line::styled(trunc(&meta, usize::from(inner.width)), muted),
+            ],
+            _ => vec![
+                Line::styled(FILE_GLYPH, Style::new().fg(glyph_color).bold()),
+                Line::raw(""),
+                Line::styled(
+                    trunc(file.file_name(), usize::from(inner.width)),
+                    name_style,
+                ),
+                Line::styled(trunc(&file.path, usize::from(inner.width)), muted),
+                Line::from(status_spans),
+                Line::raw(""),
+                Line::styled(trunc(&meta, usize::from(inner.width)), muted),
+                Line::styled(trunc(&detail, usize::from(inner.width)), muted),
+            ],
+        };
+        for (offset, line) in lines.into_iter().enumerate() {
+            if offset >= usize::from(inner.height) {
+                break;
+            }
+            centered(
+                f,
+                Rect::new(inner.x, inner.y + offset as u16, inner.width, 1),
+                line,
+                Style::new().bg(tile_bg),
+            );
+        }
+    }
+
+    let footer_y = body.bottom() - 1;
+    if snapshot.truncated > 0 || total_rows > rows_visible {
+        let footer = if snapshot.truncated > 0 {
+            format!("…and {} more modified files", snapshot.truncated)
+        } else {
+            format!(
+                "rows {}–{} of {total_rows}  ·  arrows select, Space open, click diff",
+                first_row + 1,
+                (first_row + rows_visible).min(total_rows)
+            )
+        };
+        f.buffer_mut().set_stringn(
+            body.x + 1,
+            footer_y,
+            trunc(&footer, usize::from(body.width.saturating_sub(2))),
+            usize::from(body.width.saturating_sub(2)),
+            Style::new().fg(palette.muted).bg(bg),
+        );
+    }
+}
+
+/// The dsa `-c` style tree: root/, ├──/╰── branches, dirs first,
+/// single-child chains flattened, files packed in columns with line
+/// counts. Only extensions present among modified files are in the tree;
+/// new files are green, modified orange (as in the grid), both with
+/// +/− counts; same-extension neighbours
+/// gray.
+fn draw_changes_tree(
+    f: &mut Frame,
+    app: &mut App,
+    pane: crate::bsp::PaneId,
+    area: Rect,
+    bg: Color,
+    hits: &mut HitRects,
+) {
+    use crate::changes::{TreeFile, TreeNode};
+    let palette = app.theme.palette();
+    let green = CHANGES_GREEN;
+    let red = Color::Rgb(248, 130, 130);
+    let count_gray = Color::Rgb(110, 116, 130);
+    let guide = Style::new().fg(palette.muted).bg(bg);
+    let selected_path = app.changes.selected.clone();
+
+    // One display line: spans plus clickable entries on it
+    // (x offset, width, snapshot index if modified, repo-relative path).
+    type TreeLine = (Vec<Span<'static>>, Vec<(u16, u16, Option<usize>, String)>);
+    type EntryFn<'a> = &'a dyn Fn(&TreeFile, &str) -> (Vec<Span<'static>>, u16);
+    let mut lines: Vec<TreeLine> = Vec::new();
+
+    let entry = |file: &TreeFile, display: &str| -> (Vec<Span<'static>>, u16) {
+        let is_selected = selected_path.as_deref() == Some(file.path.as_str());
+        let pop = app
+            .changes
+            .popped
+            .get(&file.path)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(900));
+        let entry_bg = if pop {
+            Color::Rgb(58, 38, 18)
+        } else if is_selected {
+            palette.raised
+        } else {
+            bg
+        };
+        let mut spans = Vec::new();
+        match file.modified {
+            Some(index) => {
+                let name_color = if app
+                    .changes
+                    .snapshot
+                    .files
+                    .get(index)
+                    .is_some_and(|file| file.is_new())
+                {
+                    green
+                } else {
+                    CHANGES_ORANGE
+                };
+                spans.push(Span::styled(
+                    display.to_owned(),
+                    Style::new().fg(name_color).bg(entry_bg).bold(),
+                ));
+                if let Some(changed) = app.changes.snapshot.files.get(index) {
+                    if changed.binary {
+                        spans.push(Span::styled(
+                            " binary",
+                            Style::new().fg(count_gray).bg(entry_bg),
+                        ));
+                    } else if let (Some(added), Some(deleted)) =
+                        (changed.additions, changed.deletions)
+                    {
+                        spans.push(Span::styled(
+                            format!(" +{added}"),
+                            Style::new().fg(green).bg(entry_bg),
+                        ));
+                        spans.push(Span::styled(
+                            format!(" −{deleted}"),
+                            Style::new().fg(red).bg(entry_bg),
+                        ));
+                    }
+                }
+            }
+            None => spans.push(Span::styled(
+                display.to_owned(),
+                Style::new().fg(palette.muted).bg(entry_bg),
+            )),
+        }
+        if let Some(count) = file.lines {
+            spans.push(Span::styled(
+                format!(" {count}L"),
+                Style::new().fg(count_gray).bg(entry_bg),
+            ));
+        }
+        let width = spans.iter().map(|span| span.content.width() as u16).sum();
+        (spans, width)
+    };
+
+    fn flatten(node: &TreeNode) -> (String, &TreeNode) {
+        let mut name = node.name.clone();
+        let mut end = node;
+        while end.files.is_empty() && end.dirs.len() == 1 {
+            end = &end.dirs[0];
+            name = format!("{name}/{}", end.name);
+        }
+        (name, end)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect(
+        node: &TreeNode,
+        prefix: &str,
+        avail: u16,
+        entry: EntryFn,
+        guide: Style,
+        dir_style: Style,
+        lines: &mut Vec<TreeLine>,
+    ) {
+        // Children: flattened dirs first, then this node's files as one
+        // column-packed group. A flattened dir holding a single file
+        // renders as that file, dsa style (`src/app.rs`).
+        enum Child<'a> {
+            Dir(String, &'a TreeNode),
+            Files(Vec<(String, &'a TreeFile)>),
+        }
+        let mut children: Vec<Child> = Vec::new();
+        let mut loose: Vec<(String, &TreeFile)> = Vec::new();
+        for dir in &node.dirs {
+            let (name, end) = flatten(dir);
+            if end.dirs.is_empty() && end.files.len() == 1 {
+                let file = &end.files[0];
+                let display = format!(
+                    "{name}/{}",
+                    file.path.rsplit('/').next().unwrap_or(&file.path)
+                );
+                loose.push((display, file));
+            } else {
+                children.push(Child::Dir(name, end));
+            }
+        }
+        loose.extend(
+            node.files
+                .iter()
+                .map(|file| {
+                    (
+                        file.path
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&file.path)
+                            .to_owned(),
+                        file,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        if !loose.is_empty() {
+            children.push(Child::Files(loose));
+        }
+        let last = children.len().saturating_sub(1);
+        for (index, child) in children.into_iter().enumerate() {
+            let branch = if index == last {
+                "╰── "
+            } else {
+                "├── "
+            };
+            let cont = if index == last { "    " } else { "│   " };
+            match child {
+                Child::Dir(name, end) => {
+                    lines.push((
+                        vec![
+                            Span::styled(format!("{prefix}{branch}"), guide),
+                            Span::styled(format!("{name}/"), dir_style),
+                        ],
+                        Vec::new(),
+                    ));
+                    collect(
+                        end,
+                        &format!("{prefix}{cont}"),
+                        avail,
+                        entry,
+                        guide,
+                        dir_style,
+                        lines,
+                    );
+                }
+                Child::Files(files) => {
+                    let entries: Vec<(Vec<Span<'static>>, u16, Option<usize>, String)> = files
+                        .iter()
+                        .map(|(display, file)| {
+                            let (spans, width) = entry(file, display);
+                            (spans, width, file.modified, file.path.clone())
+                        })
+                        .collect();
+                    let cell_w = entries
+                        .iter()
+                        .map(|(_, width, _, _)| *width)
+                        .max()
+                        .unwrap_or(0)
+                        + 2;
+                    let room = avail
+                        .saturating_sub((prefix.width() + 4) as u16)
+                        .max(cell_w);
+                    let cols = usize::from((room / cell_w).max(1));
+                    let rows = entries.len().div_ceil(cols);
+                    for row in 0..rows {
+                        let head = if row == 0 {
+                            format!("{prefix}{branch}")
+                        } else {
+                            format!("{prefix}{cont}")
+                        };
+                        let mut spans = vec![Span::styled(head.clone(), guide)];
+                        let mut clicks = Vec::new();
+                        let mut x = head.width() as u16;
+                        for col in 0..cols {
+                            let at = col * rows + row;
+                            if at >= entries.len() {
+                                break;
+                            }
+                            let (entry_spans, width, modified, path) = &entries[at];
+                            clicks.push((x, *width, *modified, path.clone()));
+                            spans.extend(entry_spans.iter().cloned());
+                            let pad = cell_w.saturating_sub(*width);
+                            if col + 1 < cols && at + rows < entries.len() {
+                                spans.push(Span::raw(" ".repeat(usize::from(pad))));
+                            }
+                            x += cell_w;
+                        }
+                        lines.push((spans, clicks));
+                    }
+                }
+            }
+        }
+    }
+
+    let root_name = app
+        .changes
+        .snapshot
+        .root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    lines.push((
+        vec![Span::styled(
+            format!("{root_name}/"),
+            Style::new().fg(CHANGES_ORANGE).bg(bg).bold(),
+        )],
+        Vec::new(),
+    ));
+    let dir_style = Style::new().fg(Color::Rgb(220, 223, 228)).bg(bg).bold();
+    // Clone the tree so the entry closure can borrow the app.
+    let tree = app.changes.tree.clone();
+    collect(&tree, "", area.width, &entry, guide, dir_style, &mut lines);
+
+    let footer = {
+        let exts: Vec<String> = app
+            .changes
+            .tree_extensions
+            .iter()
+            .map(|ext| {
+                if ext.is_empty() {
+                    "(no ext)".to_owned()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect();
+        format!(
+            "tree · showing {} · {} of {} files · g grid",
+            exts.join(" "),
+            app.changes.tree_shown,
+            app.changes.tree_total
+        )
+    };
+    let view_h = usize::from(area.height.saturating_sub(1)).max(1);
+    // Keep the selected modified file in view.
+    if let Some(selected) = &selected_path {
+        if let Some(at) = lines.iter().position(|(_, clicks)| {
+            clicks.iter().any(|(_, _, index, _)| {
+                index.is_some_and(|index| {
+                    app.changes
+                        .snapshot
+                        .files
+                        .get(index)
+                        .is_some_and(|file| &file.path == selected)
+                })
+            })
+        }) {
+            if at < app.changes.tree_scroll {
+                app.changes.tree_scroll = at;
+            } else if at >= app.changes.tree_scroll + view_h {
+                app.changes.tree_scroll = at + 1 - view_h;
+            }
+        }
+    }
+    app.changes.tree_scroll = app
+        .changes
+        .tree_scroll
+        .min(lines.len().saturating_sub(view_h));
+    let scroll = app.changes.tree_scroll;
+    for (offset, (spans, clicks)) in lines.iter().skip(scroll).take(view_h).enumerate() {
+        let y = area.y + offset as u16;
+        let mut x = area.x;
+        for span in spans {
+            let width = span.content.width() as u16;
+            if x >= area.right() {
+                break;
+            }
+            let room = usize::from(area.right() - x);
+            f.buffer_mut()
+                .set_stringn(x, y, &span.content, room, span.style);
+            x += width;
+        }
+        for (click_x, click_w, index, path) in clicks {
+            let rect = Rect::new(area.x + click_x, y, *click_w, 1);
+            match index {
+                Some(index) => hits.changes_tiles.push((pane, *index, rect)),
+                None => hits.changes_tree_files.push((pane, path.clone(), rect)),
+            }
+        }
+    }
+    f.buffer_mut().set_stringn(
+        area.x + 1,
+        area.bottom() - 1,
+        trunc(&footer, usize::from(area.width.saturating_sub(2))),
+        usize::from(area.width.saturating_sub(2)),
+        Style::new().fg(palette.muted).bg(bg),
+    );
+}
+
+/// Muted syntax palette, chosen to sit on the red/green row tints
+/// without fighting the diff signal; emphasis still overrides it.
+fn token_style(token: crate::highlight::Token, base: Style) -> Style {
+    use crate::highlight::Token;
+    match token {
+        Token::Keyword => base.fg(DetailPalette::BLUE),
+        Token::String => base.fg(Color::Rgb(196, 205, 140)),
+        Token::Comment => base.fg(DetailPalette::DIM).italic(),
+        Token::Number => base.fg(Color::Rgb(232, 176, 120)),
+        Token::Type => base.fg(DetailPalette::PINK),
+        Token::Function => base.fg(DetailPalette::REFERENCE),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_diff_side(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    width: u16,
+    no: Option<usize>,
+    sign: char,
+    text: &str,
+    emph: Option<(usize, usize)>,
+    hl: &[crate::highlight::HlSpan],
+    style: Style,
+    emph_style: Style,
+    h_scroll: usize,
+) {
+    if width == 0 {
+        return;
+    }
+    buf.set_style(Rect::new(x, y, width, 1), style);
+    let gutter = match no {
+        Some(no) => format!("{no:>4} {sign} "),
+        None => "       ".to_owned(),
+    };
+    let gutter_w = (gutter.width() as u16).min(width);
+    buf.set_stringn(x, y, &gutter, usize::from(gutter_w), style.dim());
+    let text_x = x + gutter_w;
+    let text_w = width.saturating_sub(gutter_w);
+    if text_w == 0 {
+        return;
+    }
+    // Per-char styles: base, syntax color over it, intra-line emphasis
+    // over everything. Then draw run-length segments after h_scroll.
+    let chars: Vec<char> = text.chars().collect();
+    let mut styles = vec![style; chars.len()];
+    for &(start, end, token) in hl {
+        for slot in styles.iter_mut().take(end.min(chars.len())).skip(start) {
+            *slot = token_style(token, style);
+        }
+    }
+    if let Some((start, end)) = emph {
+        for slot in styles.iter_mut().take(end.min(chars.len())).skip(start) {
+            *slot = emph_style;
+        }
+    }
+    let mut cursor = text_x;
+    let mut at = h_scroll;
+    while at < chars.len() && cursor < text_x + text_w {
+        let run_style = styles[at];
+        let mut end = at + 1;
+        while end < chars.len() && styles[end] == run_style {
+            end += 1;
+        }
+        let segment: String = chars[at..end].iter().collect();
+        let room = usize::from(text_x + text_w - cursor);
+        let (next, _) = buf.set_stringn(cursor, y, &segment, room, run_style);
+        cursor = next;
+        at = end;
+    }
+}
+
+fn draw_diff_popup(f: &mut Frame, app: &mut App, hits: &mut HitRects) {
+    use crate::changes::RowKind;
+    let palette = app.theme.palette();
+    let area = f.area();
+    let width = (area.width * 92 / 100).max(40.min(area.width));
+    let height = (area.height * 88 / 100).max(10.min(area.height));
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    hits.diff_popup = Some(popup);
+    let Some(popup_state) = &app.changes.diff else {
+        return;
+    };
+    let title = format!(
+        " {FILE_GLYPH} {} — {} ",
+        trunc(
+            &popup_state.path,
+            usize::from(width.saturating_sub(24)).max(8)
+        ),
+        popup_state.status
+    );
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(changes_border_type(app))
+        .border_style(Style::new().fg(CHANGES_ORANGE))
+        .style(Style::new().bg(palette.background))
+        .title(title)
+        .title_bottom(
+            Line::from(" Esc close · j/k scroll · h/l pan · v view · e edit · wheel ")
+                .right_aligned(),
+        );
+    let inner = block.inner(popup);
+    f.render_widget(Clear, popup);
+    f.render_widget(block, popup);
+    if inner.height < 2 || inner.width < 8 {
+        return;
+    }
+    let rows = &popup_state.doc.rows;
+    let added = rows
+        .iter()
+        .filter(|row| matches!(row.kind, RowKind::Added | RowKind::Changed))
+        .count();
+    let removed = rows
+        .iter()
+        .filter(|row| matches!(row.kind, RowKind::Removed | RowKind::Changed))
+        .count();
+    let header = format!(
+        " {}  ·  HEAD → working tree  ·  +{added} −{removed}",
+        app.changes.snapshot.root.display()
+    );
+    // Header buttons at the right end: [✎ edit] [side-by-side] [single]
+    let single = app.changes.diff_single;
+    let buttons_w = 33u16;
+    let header_w = inner.width.saturating_sub(buttons_w + 1);
+    f.buffer_mut().set_stringn(
+        inner.x,
+        inner.y,
+        trunc(&header, usize::from(header_w)),
+        usize::from(header_w),
+        Style::new().fg(palette.muted).bg(palette.background),
+    );
+    if inner.width > buttons_w + 16 {
+        let bx = inner.right() - buttons_w;
+        let edit_rect = Rect::new(bx, inner.y, 8, 1);
+        f.buffer_mut().set_stringn(
+            edit_rect.x,
+            edit_rect.y,
+            " ✎ edit ",
+            8,
+            Style::new().fg(palette.link).bg(palette.raised).bold(),
+        );
+        hits.diff_edit_button = Some(edit_rect);
+        for (offset, label, is_single) in [(9u16, " side-by-side ", false), (24, " single ", true)]
+        {
+            let active = single == is_single;
+            let rect = Rect::new(bx + offset, inner.y, label.len() as u16, 1);
+            f.buffer_mut().set_stringn(
+                rect.x,
+                rect.y,
+                label,
+                label.len(),
+                if active {
+                    Style::new()
+                        .fg(Color::Rgb(20, 16, 8))
+                        .bg(CHANGES_ORANGE)
+                        .bold()
+                } else {
+                    Style::new().fg(palette.muted).bg(palette.raised)
+                },
+            );
+            hits.diff_view_buttons.push((is_single, rect));
+        }
+    }
+    let body = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+
+    let message = if popup_state.doc.binary {
+        Some("Binary file — no text diff")
+    } else if popup_state.doc.too_large {
+        Some("File too large for the prototype diff (1 MiB cap)")
+    } else if rows.is_empty() {
+        Some("No differences against HEAD")
+    } else {
+        None
+    };
+    if let Some(message) = message {
+        centered(
+            f,
+            Rect::new(body.x, body.y + body.height / 3, body.width, 1),
+            Line::styled(message, Style::new().fg(palette.muted)),
+            Style::new().bg(palette.background),
+        );
+        return;
+    }
+
+    let side_by_side = !app.changes.diff_single && body.width >= 64;
+    // Display lines: (row index, which side) — unified mode splits a changed
+    // row into its old and new halves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Side {
+        Both,
+        Old,
+        New,
+    }
+    let mut display: Vec<(usize, Side)> = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        if side_by_side || row.kind != RowKind::Changed {
+            display.push((index, Side::Both));
+        } else {
+            display.push((index, Side::Old));
+            display.push((index, Side::New));
+        }
+    }
+    let view_h = usize::from(body.height);
+    let max_scroll = display.len().saturating_sub(view_h);
+    if let Some(state) = &mut app.changes.diff {
+        state.scroll = state.scroll.min(max_scroll);
+        state.h_scroll = state.h_scroll.min(400);
+    }
+    let (scroll, h_scroll) = app
+        .changes
+        .diff
+        .as_ref()
+        .map_or((0, 0), |state| (state.scroll, state.h_scroll));
+    let doc = &app.changes.diff.as_ref().unwrap().doc;
+    let rows = &doc.rows;
+    fn hl_of(
+        spans: &[Vec<crate::highlight::HlSpan>],
+        no: Option<usize>,
+    ) -> &[crate::highlight::HlSpan] {
+        no.and_then(|no| spans.get(no - 1))
+            .map_or(&[], |line| &line[..])
+    }
+
+    let show_bar = display.len() > view_h && body.width > 2;
+    let content_w = if show_bar { body.width - 1 } else { body.width };
+    let removed_bg = Color::Rgb(58, 26, 30);
+    let added_bg = Color::Rgb(22, 46, 30);
+    let empty_bg = Color::Rgb(28, 28, 34);
+    let ink = Color::Rgb(224, 229, 242);
+
+    for (offset, &(index, side)) in display.iter().skip(scroll).take(view_h).enumerate() {
+        let y = body.y + offset as u16;
+        let row = &rows[index];
+        match row.kind {
+            RowKind::Hunk => {
+                let style = Style::new().fg(palette.link).bg(palette.raised);
+                f.buffer_mut()
+                    .set_style(Rect::new(body.x, y, content_w, 1), style);
+                f.buffer_mut().set_stringn(
+                    body.x + 1,
+                    y,
+                    trunc(&row.old, usize::from(content_w.saturating_sub(2))),
+                    usize::from(content_w.saturating_sub(2)),
+                    style,
+                );
+            }
+            RowKind::Separator => {
+                centered(
+                    f,
+                    Rect::new(body.x, y, content_w, 1),
+                    Line::styled(row.old.clone(), Style::new().fg(palette.muted)),
+                    Style::new().bg(palette.background),
+                );
+            }
+            _ => {
+                let old_style = match row.kind {
+                    RowKind::Context => Style::new().fg(palette.muted).bg(palette.background),
+                    RowKind::Added => Style::new().fg(palette.muted).bg(empty_bg),
+                    _ => Style::new().fg(ink).bg(removed_bg),
+                };
+                let new_style = match row.kind {
+                    RowKind::Context => Style::new().fg(palette.muted).bg(palette.background),
+                    RowKind::Removed => Style::new().fg(palette.muted).bg(empty_bg),
+                    _ => Style::new().fg(ink).bg(added_bg),
+                };
+                let old_emph = Style::new()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(122, 40, 48))
+                    .bold();
+                let new_emph = Style::new()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(34, 92, 52))
+                    .bold();
+                let old_sign = if row.kind == RowKind::Context {
+                    ' '
+                } else {
+                    '−'
+                };
+                let new_sign = if row.kind == RowKind::Context {
+                    ' '
+                } else {
+                    '+'
+                };
+                if side_by_side {
+                    let left_w = (content_w - 1) / 2;
+                    let right_x = body.x + left_w + 1;
+                    let right_w = content_w - left_w - 1;
+                    draw_diff_side(
+                        f.buffer_mut(),
+                        body.x,
+                        y,
+                        left_w,
+                        row.old_no,
+                        old_sign,
+                        &row.old,
+                        row.old_emph,
+                        hl_of(&doc.old_hl, row.old_no),
+                        old_style,
+                        old_emph,
+                        h_scroll,
+                    );
+                    f.buffer_mut().set_stringn(
+                        body.x + left_w,
+                        y,
+                        "│",
+                        1,
+                        Style::new().fg(palette.raised).bg(palette.background),
+                    );
+                    draw_diff_side(
+                        f.buffer_mut(),
+                        right_x,
+                        y,
+                        right_w,
+                        row.new_no,
+                        new_sign,
+                        &row.new,
+                        row.new_emph,
+                        hl_of(&doc.new_hl, row.new_no),
+                        new_style,
+                        new_emph,
+                        h_scroll,
+                    );
+                } else if side == Side::Old || row.kind == RowKind::Removed {
+                    draw_diff_side(
+                        f.buffer_mut(),
+                        body.x,
+                        y,
+                        content_w,
+                        row.old_no,
+                        old_sign,
+                        &row.old,
+                        row.old_emph,
+                        hl_of(&doc.old_hl, row.old_no),
+                        old_style,
+                        old_emph,
+                        h_scroll,
+                    );
+                } else {
+                    draw_diff_side(
+                        f.buffer_mut(),
+                        body.x,
+                        y,
+                        content_w,
+                        row.new_no,
+                        new_sign,
+                        &row.new,
+                        row.new_emph,
+                        hl_of(&doc.new_hl, row.new_no),
+                        new_style,
+                        new_emph,
+                        h_scroll,
+                    );
+                }
+            }
+        }
+    }
+    if show_bar {
+        let track = Rect::new(body.right() - 1, body.y, 1, body.height);
+        let thumb_h = ((view_h * usize::from(body.height)) / display.len()).max(1) as u16;
+        let travel = body.height.saturating_sub(thumb_h);
+        let thumb_y = body.y
+            + (travel as usize * scroll)
+                .checked_div(max_scroll)
+                .unwrap_or(0) as u16;
+        for y in track.y..track.bottom() {
+            let in_thumb = y >= thumb_y && y < thumb_y + thumb_h;
+            f.buffer_mut().set_stringn(
+                track.x,
+                y,
+                if in_thumb { "█" } else { "│" },
+                1,
+                Style::new()
+                    .fg(if in_thumb {
+                        CHANGES_ORANGE
+                    } else {
+                        palette.raised
+                    })
+                    .bg(palette.background),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -7848,8 +8992,8 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         app.handle_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), 24);
         // Settings pages are Shortcuts, Display, Theme, Session, Data & Storage,
-        // Monitoring, Recording.
-        for _ in 0..4 {
+        // Monitoring, Recording, Editor.
+        for _ in 0..5 {
             app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), 24);
         }
         for _ in 0..7 {

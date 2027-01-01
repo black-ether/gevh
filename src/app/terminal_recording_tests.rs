@@ -456,6 +456,13 @@ fn recording_settings_default_persist_toggle_independently_and_render() {
         ),
         24,
     );
+    app.handle_key(
+        crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::BackTab,
+            crossterm::event::KeyModifiers::NONE,
+        ),
+        24,
+    );
     assert_eq!(app.settings_page, SettingsPage::Recording);
     let text = render_rows(&mut app, 100, 24).join("\n");
     assert!(text.contains("Settings / Terminal Recording"), "{text}");

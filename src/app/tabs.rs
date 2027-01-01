@@ -8,8 +8,9 @@ fn tab_rank(kind: TabKind) -> u8 {
         TabKind::Detail => 1,
         TabKind::Answer => 2,
         TabKind::System => 3,
-        TabKind::Notepad => 4,
-        TabKind::Shell(_) => 5,
+        TabKind::Changes => 4,
+        TabKind::Notepad => 5,
+        TabKind::Shell(_) => 6,
     }
 }
 
@@ -27,7 +28,7 @@ pub(super) fn insert_tab_canonical(strip: &mut TabStrip, tab: Tab) {
             .iter()
             .rposition(|existing| matches!(existing.kind(), TabKind::Session(_)))
             .map_or(0, |index| index + 1),
-        TabKind::Detail | TabKind::Answer | TabKind::System | TabKind::Notepad => {
+        TabKind::Detail | TabKind::Answer | TabKind::System | TabKind::Changes | TabKind::Notepad => {
             let rank = tab_rank(tab.kind());
             strip
                 .tabs()
@@ -58,7 +59,13 @@ impl App {
         pane: crate::bsp::PaneId,
     ) -> &'static [(&'static str, Option<pane::Kind>)] {
         if self.pane_imported(pane) {
-            &[TAB_TYPES[0], TAB_TYPES[1], TAB_TYPES[4], TAB_TYPES[5]]
+            &[
+                TAB_TYPES[0],
+                TAB_TYPES[1],
+                TAB_TYPES[4],
+                TAB_TYPES[5],
+                TAB_TYPES[6],
+            ]
         } else {
             &TAB_TYPES
         }
@@ -188,6 +195,7 @@ impl App {
                 | (TabKind::Detail, pane::Kind::Detail)
                 | (TabKind::Answer, pane::Kind::Answer)
                 | (TabKind::System, pane::Kind::System)
+                | (TabKind::Changes, pane::Kind::Changes)
         );
         if same {
             self.win.layout.set_focus(pane);
@@ -390,7 +398,11 @@ impl App {
             ReplacementDestination::Kind(kind) => {
                 if !matches!(
                     kind,
-                    pane::Kind::Wall | pane::Kind::Detail | pane::Kind::Answer | pane::Kind::System
+                    pane::Kind::Wall
+                        | pane::Kind::Detail
+                        | pane::Kind::Answer
+                        | pane::Kind::System
+                        | pane::Kind::Changes
                 ) || !self.supports_tab_in(pane, *kind)
                 {
                     return Err("Replacement destination is no longer available".into());
@@ -520,6 +532,10 @@ impl App {
                     pane::Kind::System => {
                         let id = self.win.allocate_tab_id();
                         Tab::new(id, TabKind::System)
+                    }
+                    pane::Kind::Changes => {
+                        let id = self.win.allocate_tab_id();
+                        Tab::new(id, TabKind::Changes)
                     }
                     _ => return Err("Replacement destination is no longer available".into()),
                 };
@@ -694,7 +710,9 @@ impl App {
     pub(crate) fn supports_tab_in(&self, pane: crate::bsp::PaneId, kind: pane::Kind) -> bool {
         match kind {
             pane::Kind::System => !self.pane_imported(pane),
-            pane::Kind::Answer => !self.pane_imported(pane) || self.recorded_answer_view(pane).is_some(),
+            pane::Kind::Answer => {
+                !self.pane_imported(pane) || self.recorded_answer_view(pane).is_some()
+            }
             _ => true,
         }
     }
@@ -799,6 +817,8 @@ impl App {
         strip.push(Tab::new(answer_id, TabKind::Answer));
         let system_id = self.win.allocate_tab_id();
         strip.push(Tab::new(system_id, TabKind::System));
+        let changes_id = self.win.allocate_tab_id();
+        strip.push(Tab::new(changes_id, TabKind::Changes));
         strip.activate(detail_id);
         let shared: Vec<ShellId> = self.ws.shared_shells().collect();
         for shell in shared {
@@ -1096,6 +1116,7 @@ impl App {
             pane::Kind::Detail,
             pane::Kind::Answer,
             pane::Kind::System,
+            pane::Kind::Changes,
         ] {
             if !self.tab_is_open(id, kind) {
                 let _ = self.open_tab_for_kind(id, kind);
@@ -1129,6 +1150,10 @@ impl App {
             pane::Kind::System => {
                 let id = self.win.allocate_tab_id();
                 (Tab::new(id, TabKind::System), id)
+            }
+            pane::Kind::Changes => {
+                let id = self.win.allocate_tab_id();
+                (Tab::new(id, TabKind::Changes), id)
             }
             // Private (and detached) terminals are only placed by their own
             // creation or the explicit recovery attach path; the test-only

@@ -180,6 +180,7 @@ fn closing_session_hides_its_tab_and_keeps_the_pane_open() {
     app.handle_key(close, 5);
     app.handle_key(close, 5);
     app.handle_key(close, 5);
+    app.handle_key(close, 5);
     assert_eq!(app.kind(), pane::Kind::Empty);
     assert!(app.win.tab_strip(id).unwrap().tabs().is_empty());
     assert_eq!(app.win.layout.pane_count(), 1);
@@ -287,7 +288,12 @@ fn closing_final_session_tab_keeps_pane_as_explicit_empty_state() {
             .unwrap();
     let mut app = App::from_session(session);
     let pane = app.win.layout.focus();
-    for kind in [pane::Kind::Answer, pane::Kind::System, pane::Kind::Detail] {
+    for kind in [
+        pane::Kind::Answer,
+        pane::Kind::System,
+        pane::Kind::Changes,
+        pane::Kind::Detail,
+    ] {
         if let Some(tab) = app.tab_id_for_kind(pane, kind) {
             app.remove_tab(pane, tab);
         }

@@ -286,10 +286,14 @@ fn conflicting_shell_rename_keeps_prompt_and_original_name() {
     app.try_open_shell(&crate::shell::executable()).unwrap();
     let second = app.focused_shell_id();
     app.rename_shell(first, Some("First shell".into())).unwrap();
-    app.rename_shell(second, Some("Second shell".into())).unwrap();
+    app.rename_shell(second, Some("Second shell".into()))
+        .unwrap();
     app.begin_shell_rename(second);
     rename_prompt(&mut app, "First shell");
-    let prompt = app.shell_rename.as_ref().expect("conflict keeps prompt open");
+    let prompt = app
+        .shell_rename
+        .as_ref()
+        .expect("conflict keeps prompt open");
     assert!(
         prompt
             .error
@@ -305,14 +309,8 @@ fn conflicting_shell_rename_keeps_prompt_and_original_name() {
     );
     rename_prompt(&mut app, "Third shell");
     assert!(app.shell_rename.is_none());
-    assert_eq!(
-        app.terminal_title(second).as_deref(),
-        Some("Third shell")
-    );
-    assert_eq!(
-        app.terminal_title(first).as_deref(),
-        Some("First shell")
-    );
+    assert_eq!(app.terminal_title(second).as_deref(), Some("Third shell"));
+    assert_eq!(app.terminal_title(first).as_deref(), Some("First shell"));
     assert!(app.tab_is_open(pane, pane::Kind::Shell(first)));
 }
 
@@ -427,7 +425,7 @@ fn unified_notepad_picker_handles_mouse_keyboard_and_open_note_identity() {
     let menu = rendered(&terminal);
     assert!(!menu.contains("Notes ("), "{menu}");
     assert!(menu.contains("Notepad"), "{menu}");
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     assert!(app.note_menu.is_some());
     draw(&mut app, &mut terminal);
     let picker = rendered(&terminal);
@@ -449,7 +447,7 @@ fn unified_notepad_picker_handles_mouse_keyboard_and_open_note_identity() {
 
     // Mouse: New note replaces the clicked Note tab in place.
     right_click_tab(&mut app, &mut terminal, pane, pane::Kind::Notepad);
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     draw(&mut app, &mut terminal);
     let (popup, first) = app.hits.note_menu.expect("notepad picker drawn");
     assert_eq!(first, 0);
@@ -462,7 +460,7 @@ fn unified_notepad_picker_handles_mouse_keyboard_and_open_note_identity() {
 
     // Mouse: selecting a different saved note replaces the clicked tab.
     right_click_tab(&mut app, &mut terminal, pane, pane::Kind::Notepad);
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     draw(&mut app, &mut terminal);
     let (popup, first) = app.hits.note_menu.expect("notepad picker drawn");
     let alpha_entry = app
@@ -488,7 +486,7 @@ fn unified_notepad_picker_handles_mouse_keyboard_and_open_note_identity() {
     let session_tab_id = app.win.tab_strip(pane).unwrap().active_tab().unwrap().id();
     assert_ne!(session_tab_id, alpha_tab);
     right_click_tab(&mut app, &mut terminal, pane, pane::Kind::SessionTab(1));
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     draw(&mut app, &mut terminal);
     let (popup, first) = app.hits.note_menu.expect("notepad picker drawn");
     let alpha_entry = app
@@ -632,7 +630,7 @@ fn replacing_running_terminal_tab_detaches_without_terminating() {
 
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
     right_click_tab(&mut app, &mut terminal, pane, pane::Kind::Shell(shell));
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     assert!(app.note_menu.is_some());
     key(&mut app, KeyCode::Enter);
     assert!(
@@ -775,19 +773,21 @@ fn replacing_session_tab_cleans_view_and_preserves_layout_and_other_tabs() {
     let detail_id = app.tab_id_for_kind(pane, pane::Kind::Detail).unwrap();
     let answer_id = app.tab_id_for_kind(pane, pane::Kind::Answer).unwrap();
     let system_id = app.tab_id_for_kind(pane, pane::Kind::System).unwrap();
+    let changes_id = app.tab_id_for_kind(pane, pane::Kind::Changes).unwrap();
     let pane_count = app.win.layout.pane_count();
     let mut terminal = Terminal::new(TestBackend::new(120, 24)).unwrap();
     right_click_tab(&mut app, &mut terminal, pane, pane::Kind::Wall);
-    key(&mut app, KeyCode::Char('6'));
+    key(&mut app, KeyCode::Char('7'));
     key(&mut app, KeyCode::Enter);
 
     let strip = app.win.tab_strip(pane).unwrap();
-    assert_eq!(strip.tabs().len(), 4);
+    assert_eq!(strip.tabs().len(), 5);
     assert_eq!(strip.tabs()[0].kind(), TabKind::Notepad);
     assert!(!strip.contains(session_tab));
     assert_eq!(strip.tabs()[1].id(), detail_id);
     assert_eq!(strip.tabs()[2].id(), answer_id);
     assert_eq!(strip.tabs()[3].id(), system_id);
+    assert_eq!(strip.tabs()[4].id(), changes_id);
     assert_eq!(strip.active_tab().unwrap().kind(), TabKind::Notepad);
     assert!(!app.win.views.contains(view));
     assert!(app.ws.get(session).is_some());

@@ -952,7 +952,7 @@ fn panel_tabs_survive_a_relaunch() {
         expected[0],
         (
             // A pane that was never split keeps every default tab open.
-            ["session", "detail", "answer", "system"]
+            ["session", "detail", "answer", "system", "changes"]
                 .map(str::to_owned)
                 .to_vec(),
             "detail".to_owned()

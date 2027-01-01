@@ -459,6 +459,47 @@ impl App {
             }
             return;
         }
+        if self.changes.diff.is_some() {
+            // The diff window is modal: wheel scrolls it, a click outside
+            // closes it, everything else is swallowed.
+            let point = (m.column, m.row).into();
+            match m.kind {
+                MouseEventKind::ScrollDown => {
+                    if let Some(popup) = &mut self.changes.diff {
+                        popup.scroll += 3;
+                    }
+                }
+                MouseEventKind::ScrollUp => {
+                    if let Some(popup) = &mut self.changes.diff {
+                        popup.scroll = popup.scroll.saturating_sub(3);
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if self
+                        .hits
+                        .diff_edit_button
+                        .is_some_and(|r| r.contains(point))
+                    {
+                        self.open_diff_in_editor();
+                    } else if let Some(&(single, _)) = self
+                        .hits
+                        .diff_view_buttons
+                        .iter()
+                        .find(|(_, rect)| rect.contains(point))
+                    {
+                        self.changes.diff_single = single;
+                    } else if !self
+                        .hits
+                        .diff_popup
+                        .is_some_and(|rect| rect.contains(point))
+                    {
+                        self.changes.diff = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if self.child_gesture(m) {
             return;
         }
@@ -569,10 +610,18 @@ impl App {
         }
         if m.kind == MouseEventKind::Down(MouseButton::Left) {
             let point = (m.column, m.row).into();
-            if let Some(&(pane, _)) = self.hits.notepad_settings_buttons.iter().find(|(pane, rect)| {
-                rect.contains(point)
-                    && matches!(self.kind_in(*pane), pane::Kind::Notepad | pane::Kind::Empty)
-            }) {
+            if let Some(&(pane, _)) =
+                self.hits
+                    .notepad_settings_buttons
+                    .iter()
+                    .find(|(pane, rect)| {
+                        rect.contains(point)
+                            && matches!(
+                                self.kind_in(*pane),
+                                pane::Kind::Notepad | pane::Kind::Empty
+                            )
+                    })
+            {
                 self.toggle_notepad_settings(pane);
                 return;
             }
@@ -1190,8 +1239,55 @@ impl App {
                     return;
                 }
 
-                // The file link in the detail pane is a real link: try to open it.
                 let position = (m.column, m.row).into();
+                // The Changes header switch flips grid <-> tree view.
+                if let Some(&(pane, _)) =
+                    self.hits.changes_view_buttons.iter().find(|(pane, rect)| {
+                        rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                    })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.toggle_changes_tree();
+                    return;
+                }
+                // The Changes header +/− buttons step the tile grid size.
+                if let Some(&(pane, step, _)) =
+                    self.hits
+                        .changes_grid_buttons
+                        .iter()
+                        .find(|(pane, _, rect)| {
+                            rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                        })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.adjust_changes_grid(step);
+                    return;
+                }
+                // A modified Changes file pops its diff on click; an
+                // unmodified tree neighbour has no diff, so it opens.
+                if let Some(&(pane, index, _)) =
+                    self.hits.changes_tiles.iter().find(|(pane, _, rect)| {
+                        rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                    })
+                {
+                    self.win.layout.set_focus(pane);
+                    self.open_changes_diff_at(index);
+                    return;
+                }
+                if let Some((pane, path, _)) = self
+                    .hits
+                    .changes_tree_files
+                    .iter()
+                    .find(|(pane, _, rect)| {
+                        rect.contains(position) && self.kind_in(*pane) == pane::Kind::Changes
+                    })
+                    .cloned()
+                {
+                    self.win.layout.set_focus(pane);
+                    self.open_file_in_editor(&path);
+                    return;
+                }
+                // The file link in the detail pane is a real link: try to open it.
                 if let Some(link) = self
                     .hits
                     .file_links
@@ -1301,10 +1397,7 @@ impl App {
                 }
                 if let Some(&(pane, area)) = self.hits.notepad_areas.iter().find(|(pane, area)| {
                     area.contains((m.column, m.row).into())
-                        && matches!(
-                            self.kind_in(*pane),
-                            pane::Kind::Notepad | pane::Kind::Empty
-                        )
+                        && matches!(self.kind_in(*pane), pane::Kind::Notepad | pane::Kind::Empty)
                 }) {
                     self.win.layout.set_focus(pane);
                     let shift = m.modifiers.contains(KeyModifiers::SHIFT);
@@ -1370,6 +1463,17 @@ impl App {
                         }
                     }
                     pane::Kind::System => {}
+                    pane::Kind::Changes => {
+                        if self.changes.tree_mode {
+                            self.changes.tree_scroll = self
+                                .changes
+                                .tree_scroll
+                                .saturating_add_signed(rows as isize);
+                        } else {
+                            let cols = self.changes.cols.max(1) as isize;
+                            self.move_changes_selection(if rows > 0 { cols } else { -cols });
+                        }
+                    }
                     pane::Kind::Notepad | pane::Kind::Empty => {
                         self.scroll_notepad(id, rows as isize, viewport_h);
                     }
@@ -1430,15 +1534,10 @@ impl App {
                 if let Some((pane, grab_offset)) = self.notepad_scroll_drag {
                     if let Some(bar) = self.hits.notepad_scrollbars.iter().copied().find(|bar| {
                         bar.pane == pane
-                            && matches!(
-                                self.kind_in(pane),
-                                pane::Kind::Notepad | pane::Kind::Empty
-                            )
+                            && matches!(self.kind_in(pane), pane::Kind::Notepad | pane::Kind::Empty)
                     }) {
-                        let scroll = bar.scroll_at(
-                            m.row,
-                            grab_offset.min(bar.thumb.height.saturating_sub(1)),
-                        );
+                        let scroll = bar
+                            .scroll_at(m.row, grab_offset.min(bar.thumb.height.saturating_sub(1)));
                         self.set_notepad_scroll(pane, usize::from(scroll));
                     }
                     return;

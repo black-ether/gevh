@@ -346,7 +346,12 @@ fn empty_session_view_and_completed_open_recording_bottom_status() {
     };
     app.git_repository = Some(checkout);
     let pane = app.win.layout.focus();
-    for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
+    for kind in [
+        pane::Kind::Detail,
+        pane::Kind::Answer,
+        pane::Kind::System,
+        pane::Kind::Changes,
+    ] {
         if let Some(tab) = app.tab_id_for_kind(pane, kind) {
             app.remove_tab(pane, tab);
         }

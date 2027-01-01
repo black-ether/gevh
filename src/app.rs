@@ -22,32 +22,29 @@ use crate::session::playback::{Playback, PlaybackAction};
 use crate::session::Repository;
 use crate::session_view::{SessionView, SessionViewId, Views, WallMode};
 pub(crate) use detail::{DetailId, DetailTarget, DetailView, TextViewport};
+use input_mouse::{ContextDrag, Drag};
 #[allow(unused_imports)]
-pub(crate) use notepad::{
-    cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard,
-};
+pub(crate) use notepad::{cursor_row, cursor_visual_col, wrap_text, NotepadDoc, PendingDiscard};
 pub(crate) use notes::{
     LayoutRestoreContext, NoteAvailability, NoteConflictAction, NoteConflictChoice,
     NoteConflictContinuation, NoteConflictKind, NoteConflictPrompt, NoteConflictStage,
     NoteDiscardSet, NoteDiskContent, NoteId, NoteMenu, NoteRename, NoteSaveError, NoteTabConfig,
 };
-use input_mouse::{ContextDrag, Drag};
 use playback::TimelineDrag;
 #[allow(unused_imports)]
 pub(crate) use search::SearchResult;
 pub(crate) use storage::{StoragePageState, StorageScanState};
 pub use tab_strip::TabId;
+pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub use terminal_access::{
     validate_terminal_geometry, PendingTerminalInput, TerminalAccessError, TerminalCapture,
     TerminalCreateOptions, TerminalCreation, TerminalCursor, TerminalDimensions, TerminalExit,
     TerminalInputAction, TerminalInputOutcome, TerminalInputReceipt, TerminalKey,
     TerminalPlacement, TerminalRecording, TerminalRecordingState, TerminalResize,
-    TerminalScreenRow, TerminalSignal, TerminalStatus, TerminalSummary,
-    DEFAULT_TERMINAL_COLUMNS, DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS,
-    MAX_TERMINAL_ROWS,
+    TerminalScreenRow, TerminalSignal, TerminalStatus, TerminalSummary, DEFAULT_TERMINAL_COLUMNS,
+    DEFAULT_TERMINAL_ROWS, MAX_TERMINAL_CELLS, MAX_TERMINAL_COLUMNS, MAX_TERMINAL_ROWS,
 };
 pub use terminal_events::{TerminalEventKind, TerminalRemovedReason};
-pub(crate) use tab_strip::{Tab, TabKind, TabStrip};
 pub(crate) use workspace::SessionId;
 pub(crate) use workspace::{
     DemoSession, LoadingSession, RecordedSession, SessionRecord, SessionSource, StaticSession,
@@ -66,11 +63,12 @@ pub enum Glyphs {
     Emoji,
 }
 
-pub const TAB_TYPES: [(&str, Option<pane::Kind>); 6] = [
+pub const TAB_TYPES: [(&str, Option<pane::Kind>); 7] = [
     ("Session", Some(pane::Kind::Wall)),
     ("Details", Some(pane::Kind::Detail)),
     ("Feedback", Some(pane::Kind::Answer)),
     ("Request", Some(pane::Kind::System)),
+    ("Changes", Some(pane::Kind::Changes)),
     ("Shell", None),
     ("Notepad", Some(pane::Kind::Notepad)),
 ];
@@ -391,6 +389,20 @@ pub struct HitRects {
     pub(crate) terminal_replace_buttons: Vec<(TerminalReplaceChoice, Rect)>,
     /// Buttons of the Notepad conflict/unavailable resolution popup.
     pub(crate) note_conflict_buttons: Vec<(NoteConflictChoice, Rect)>,
+    /// (owning pane, file index, rect) for each Changes tile/tree entry drawn.
+    pub(crate) changes_tiles: Vec<(crate::bsp::PaneId, usize, Rect)>,
+    /// (owning pane, repo-relative path, rect) for unmodified tree entries.
+    pub(crate) changes_tree_files: Vec<(crate::bsp::PaneId, String, Rect)>,
+    /// (owning pane, step, rect) for the Changes grid +/− header buttons.
+    pub(crate) changes_grid_buttons: Vec<(crate::bsp::PaneId, i8, Rect)>,
+    /// (owning pane, rect) for the Changes grid/tree switch button.
+    pub(crate) changes_view_buttons: Vec<(crate::bsp::PaneId, Rect)>,
+    /// The open diff popup's rect, for click-outside-to-close and wheel.
+    pub(crate) diff_popup: Option<Rect>,
+    /// (single-view?, rect) for the diff window's view-mode buttons.
+    pub(crate) diff_view_buttons: Vec<(bool, Rect)>,
+    /// The diff window's edit button rect.
+    pub(crate) diff_edit_button: Option<Rect>,
 }
 
 impl HitRects {
@@ -450,6 +462,13 @@ impl HitRects {
             && self.wall_bodies == other.wall_bodies
             && self.terminal_replace_buttons == other.terminal_replace_buttons
             && self.note_conflict_buttons == other.note_conflict_buttons
+            && self.changes_tiles == other.changes_tiles
+            && self.changes_tree_files == other.changes_tree_files
+            && self.changes_grid_buttons == other.changes_grid_buttons
+            && self.changes_view_buttons == other.changes_view_buttons
+            && self.diff_popup == other.diff_popup
+            && self.diff_view_buttons == other.diff_view_buttons
+            && self.diff_edit_button == other.diff_edit_button
             && self
                 .file_links
                 .iter()
@@ -683,6 +702,25 @@ impl PromptInput {
     }
 }
 
+/// Which program the diff window's edit button opens a file with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorMode {
+    /// Whatever app the system has configured for the file type.
+    #[default]
+    Default,
+    /// The editor program at the user-configured path.
+    Custom,
+}
+
+impl EditorMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            EditorMode::Default => "Default (system app)",
+            EditorMode::Custom => "Custom",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsPage {
     #[default]
@@ -693,11 +731,12 @@ pub enum SettingsPage {
     DataStorage,
     Monitoring,
     Recording,
+    Editor,
 }
 
 impl SettingsPage {
     fn adjacent(self, reverse: bool) -> Self {
-        const PAGES: [SettingsPage; 7] = [
+        const PAGES: [SettingsPage; 8] = [
             SettingsPage::Shortcuts,
             SettingsPage::Display,
             SettingsPage::Theme,
@@ -705,6 +744,7 @@ impl SettingsPage {
             SettingsPage::DataStorage,
             SettingsPage::Monitoring,
             SettingsPage::Recording,
+            SettingsPage::Editor,
         ];
         PAGES[(self as usize + if reverse { PAGES.len() - 1 } else { 1 }) % PAGES.len()]
     }
@@ -827,6 +867,12 @@ pub struct App {
     pub(crate) session_search: Option<search::SessionSearchState>,
     pub(crate) closed_searches: std::collections::BTreeMap<SessionId, search::SessionSearchState>,
     pub settings_page: SettingsPage,
+    /// Editor the diff window's edit button opens files with.
+    pub editor_mode: EditorMode,
+    /// Custom editor program path (mode `Custom`); may contain spaces.
+    pub editor_path: String,
+    /// In-progress editor-path text entry on the Editor settings page.
+    pub(crate) editor_path_edit: Option<PromptInput>,
     pub(crate) storage_page: storage::StoragePageState,
     pub(crate) border_color_edit: Option<BorderColorEdit>,
     pub(crate) storage_roots_override: Option<crate::storage::StorageRoots>,
@@ -847,6 +893,8 @@ pub struct App {
     pub(crate) last_retention_report: Option<crate::pty::retention::RetentionReport>,
     pub(crate) terminal_events: terminal_events::TerminalEventTracker,
     pub(crate) prompt: PromptInput,
+    /// Changes tab: git snapshot, tile selection and diff popup state.
+    pub(crate) changes: changes::ChangesState,
     last_tick: Instant,
     /// Which 90 ms bucket the spinner was in, so phase changes are detectable.
     spinner_phase: u64,
@@ -1291,6 +1339,9 @@ impl App {
             session_search: None,
             closed_searches: std::collections::BTreeMap::new(),
             settings_page: SettingsPage::default(),
+            editor_mode: EditorMode::default(),
+            editor_path: String::new(),
+            editor_path_edit: None,
             storage_page: storage::StoragePageState::default(),
             border_color_edit: None,
             storage_roots_override: None,
@@ -1329,6 +1380,7 @@ impl App {
             system_metrics: crate::metrics::Metrics::default(),
             osc8: true,
             prompt: PromptInput::default(),
+            changes: changes::ChangesState::default(),
             spinner_phase: 0,
         };
         app.install_initial_strip();
@@ -2516,6 +2568,7 @@ impl App {
         let loading_changed = self.poll_loading();
         let term_changed = self.pump_shells() | self.poll_managed();
         let notes_changed = self.autosave_notes(now);
+        let changes_changed = self.poll_changes();
         self.advance_playback(now)
             || self.advance_session(elapsed_ms)
             || term_changed
@@ -2523,6 +2576,7 @@ impl App {
             || storage_changed
             || loading_changed
             || notes_changed
+            || changes_changed
     }
 
     fn advance_session(&mut self, elapsed_ms: u64) -> bool {
@@ -2569,6 +2623,10 @@ impl App {
             return Some(Duration::from_millis(50));
         }
         if self.ws.has_codex_watch() {
+            return Some(Duration::from_millis(250));
+        }
+        if self.changes_watch_enabled() {
+            // Drain git snapshots and expire tile pop highlights while idle.
             return Some(Duration::from_millis(250));
         }
         if self.timeline_drag.is_some() {
@@ -2895,6 +2953,10 @@ impl App {
             edit.error = None;
             return;
         }
+        if let Some(input) = &mut self.editor_path_edit {
+            input.paste(text);
+            return;
+        }
         if self.layout_menu.is_some()
             || self.tab_menu.is_some() && self.custom_shell.is_none()
             || self.discover_menu.is_some()
@@ -2918,11 +2980,7 @@ impl App {
                 self.prompt.paste(text)
             }
             pane::Kind::Shell(shell_id) => {
-                let result = self
-                    .ws
-                    .shells
-                    .get_mut(&shell_id)
-                    .map(|tab| tab.paste(text));
+                let result = self.ws.shells.get_mut(&shell_id).map(|tab| tab.paste(text));
                 if let Some(Err(rejection)) = result {
                     self.feedback = Some(format!("Paste refused · {}", rejection.reason()));
                 }
@@ -3018,6 +3076,8 @@ pub mod pane {
         Answer,
         /// Compose a question for the model.
         System,
+        /// Modified files in the repository, as glyph tiles with diffs.
+        Changes,
         /// A shell tab by its stable identity.
         Shell(super::ShellId),
         /// A lightweight in-memory plain-text document.
@@ -3035,6 +3095,7 @@ pub mod pane {
                     Self::Detail => "detail",
                     Self::Answer => "answer",
                     Self::System => "system",
+                    Self::Changes => "changes",
                     Self::Empty => "empty",
                     Self::Notepad => return None,
                     Self::SessionTab(tab) => return Some(format!("session-{tab}")),
@@ -3050,6 +3111,7 @@ pub mod pane {
                 "detail" => Self::Detail,
                 "answer" => Self::Answer,
                 "system" => Self::System,
+                "changes" => Self::Changes,
                 "empty" => Self::Empty,
                 _ => Self::SessionTab(name.strip_prefix("session-")?.parse().ok()?),
             })
@@ -3058,6 +3120,7 @@ pub mod pane {
 }
 
 mod catalog;
+mod changes;
 mod codex_watch;
 mod detail;
 mod discovery;
@@ -3124,13 +3187,13 @@ mod monitoring_tests;
 #[cfg(test)]
 mod nav_tests;
 #[cfg(test)]
-mod notepad_paste_tests;
+mod note_conflict_tests;
 #[cfg(test)]
-mod notepad_usability_tests;
+mod notepad_paste_tests;
 #[cfg(test)]
 mod notepad_tests;
 #[cfg(test)]
-mod note_conflict_tests;
+mod notepad_usability_tests;
 #[cfg(test)]
 mod notes_tests;
 #[cfg(test)]
@@ -3168,15 +3231,15 @@ mod storage_tests;
 #[cfg(test)]
 mod tab_interaction_tests;
 #[cfg(test)]
+mod tab_strip_tests;
+#[cfg(test)]
 mod terminal_access_tests;
 #[cfg(test)]
-mod terminal_replace_confirmation_tests;
-#[cfg(test)]
-mod tab_strip_tests;
+mod terminal_paste_tests;
 #[cfg(test)]
 mod terminal_recording_tests;
 #[cfg(test)]
-mod terminal_paste_tests;
+mod terminal_replace_confirmation_tests;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]

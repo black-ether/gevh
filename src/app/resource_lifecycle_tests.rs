@@ -417,7 +417,7 @@ fn closing_final_session_tab_with_fallback_purges_dependents_and_retains_record(
 #[test]
 fn closing_final_session_tab_without_fallback_purges_dependents_and_retains_record() {
     let mut f = session_with_dependents();
-    for kind in [Kind::Detail, Kind::Answer, Kind::System] {
+    for kind in [Kind::Detail, Kind::Answer, Kind::System, Kind::Changes] {
         if let Some(tab) = f.app.tab_id_for_kind(f.session_pane, kind) {
             f.app.remove_tab(f.session_pane, tab);
         }
@@ -573,7 +573,7 @@ fn discovery_opens_subsequent_session_in_empty_pane_after_final_session_close() 
     )
     .unwrap();
     let mut f = session_with_dependents();
-    for kind in [Kind::Detail, Kind::Answer, Kind::System] {
+    for kind in [Kind::Detail, Kind::Answer, Kind::System, Kind::Changes] {
         if let Some(tab) = f.app.tab_id_for_kind(f.session_pane, kind) {
             f.app.remove_tab(f.session_pane, tab);
         }

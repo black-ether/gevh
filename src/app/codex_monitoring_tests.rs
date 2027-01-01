@@ -1255,6 +1255,7 @@ fn monitoring_preferences_default_enabled_persist_and_apply_from_settings() {
     assert!(app.settings_open);
     app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
     app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24);
     assert_eq!(app.settings_page, SettingsPage::Monitoring);
     let text = buffer_rows(&mut app, 100, 24).join("\n");
     assert!(text.contains("Settings / Monitoring"), "{text}");
@@ -1463,7 +1464,12 @@ fn closing_final_external_session_tab_does_not_kill_harness_or_rebind_on_discove
     });
     let id = record_for_thread(&app, "thread-close").unwrap();
     let pane = app.win.layout.focus();
-    for kind in [pane::Kind::Detail, pane::Kind::Answer, pane::Kind::System] {
+    for kind in [
+        pane::Kind::Detail,
+        pane::Kind::Answer,
+        pane::Kind::System,
+        pane::Kind::Changes,
+    ] {
         if let Some(tab) = app.tab_id_for_kind(pane, kind) {
             app.remove_tab(pane, tab);
         }

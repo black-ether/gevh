@@ -495,8 +495,7 @@ impl App {
             let note_config = serialize_note_configs(&note_configs);
             if note_config.is_empty() {
                 if config.is_empty() {
-                    writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}")
-                        .unwrap();
+                    writeln!(output, "{id}|{active}|{extra}|{hidden}|{tabs}|{index}").unwrap();
                 } else {
                     writeln!(
                         output,
@@ -570,6 +569,7 @@ impl App {
                     TabKind::Detail => (Some(TabSlot::Named(pane::Kind::Detail)), None),
                     TabKind::Answer => (Some(TabSlot::Named(pane::Kind::Answer)), None),
                     TabKind::System => (Some(TabSlot::Named(pane::Kind::System)), None),
+                    TabKind::Changes => (Some(TabSlot::Named(pane::Kind::Changes)), None),
                     TabKind::Notepad => match self.win.notepads.get(&tab.id()) {
                         Some(doc) => match doc.note_id() {
                             Some(id) => {
@@ -800,8 +800,7 @@ impl App {
                 return None;
             }
             Err((_, error)) => {
-                self.feedback =
-                    Some(format!("Cannot replace layout · {}", error.message()));
+                self.feedback = Some(format!("Cannot replace layout · {}", error.message()));
                 return None;
             }
         }
@@ -873,6 +872,10 @@ impl App {
                             let tab_id = self.win.allocate_tab_id();
                             Tab::new(tab_id, TabKind::System)
                         }
+                        pane::Kind::Changes => {
+                            let tab_id = self.win.allocate_tab_id();
+                            Tab::new(tab_id, TabKind::Changes)
+                        }
                         pane::Kind::Shell(_) | pane::Kind::Empty | pane::Kind::Notepad => continue,
                     },
                     TabSlot::Notepad(id) => {
@@ -882,10 +885,7 @@ impl App {
                             .unwrap_or_default();
                         let loaded = notes::load_note(self.notes_directory.as_deref(), &id);
                         let title = if config.title.is_empty() {
-                            loaded
-                                .title
-                                .clone()
-                                .unwrap_or_else(|| "Notepad".to_owned())
+                            loaded.title.clone().unwrap_or_else(|| "Notepad".to_owned())
                         } else {
                             config.title.clone()
                         };
@@ -1166,8 +1166,7 @@ impl App {
                     );
                 }
                 Err((_, error)) => {
-                    self.feedback =
-                        Some(format!("Cannot replace layout · {}", error.message()));
+                    self.feedback = Some(format!("Cannot replace layout · {}", error.message()));
                 }
             }
         }
@@ -1234,6 +1233,19 @@ impl App {
         }
         self.detail_settings.append_preferences(&mut output);
         self.notepad_settings.append_preferences(&mut output);
+        let _ = writeln!(output, "changes_grid={}", self.changes.grid_level);
+        let _ = writeln!(output, "changes_diff_single={}", self.changes.diff_single);
+        let _ = writeln!(output, "changes_tree={}", self.changes.tree_mode);
+        let _ = writeln!(
+            output,
+            "editor_mode={}",
+            match self.editor_mode {
+                EditorMode::Default => "default",
+                EditorMode::Custom => "custom",
+            }
+        );
+        // Rest of the line verbatim: paths may contain spaces and '='.
+        let _ = writeln!(output, "editor_path={}", self.editor_path);
         output
     }
 
@@ -1343,6 +1355,31 @@ impl App {
                         crate::appearance::parse_hex_color(value)
                             .unwrap_or(crate::appearance::DEFAULT_BORDER_FOCUSED_COLOR),
                     );
+                    continue;
+                }
+                "changes_grid" => {
+                    if let Ok(level) = value.trim().parse::<u8>() {
+                        self.changes.grid_level = level.min(3);
+                    }
+                    continue;
+                }
+                "changes_diff_single" => {
+                    self.changes.diff_single = value.parse().unwrap_or(self.changes.diff_single);
+                    continue;
+                }
+                "changes_tree" => {
+                    self.changes.tree_mode = value.parse().unwrap_or(self.changes.tree_mode);
+                    continue;
+                }
+                "editor_mode" => {
+                    self.editor_mode = match value.trim() {
+                        "custom" => EditorMode::Custom,
+                        _ => EditorMode::Default,
+                    };
+                    continue;
+                }
+                "editor_path" => {
+                    self.editor_path = value.to_owned();
                     continue;
                 }
                 "border_unfocused_color" => {
